@@ -12,6 +12,7 @@
 import { truncateDescription, WORKER_LABEL_TO_SDK_CLASSIFICATION } from './utils';
 import { escapeHtml } from './lib/html-escape';
 import { sendOwnerEmail } from './lib/send-owner-email';
+import { buildOwnerNotifyEmail } from './lib/owner-notify-email';
 import {
   initSchemaAndImport as bbeInitSchemaAndImport,
   dispatchReward as bbeDispatchReward,
@@ -4127,55 +4128,14 @@ export default {
       return;
     }
 
-    // AC3: ASCII-only subject, title truncated to 80 chars.
-    const rawTitle = (report.description || '').replace(/[\r\n]+/g, ' ').trim();
-    const asciiTitle = rawTitle.replace(/[^\x20-\x7E]/g, '?');
-    const truncatedTitle = asciiTitle.length > 80
-      ? asciiTitle.substring(0, 77) + '...'
-      : asciiTitle;
-    const subject = `[Sorting History bug #${issueNumber}] ${truncatedTitle || '(no title)'}`;
-
-    // AC4: Body fields.
-    const di = report.deviceInfo;
-    const device = di?.model || 'unknown';
-    const ios = di?.osVersion || 'unknown';
-    const appVersion = di?.appVersion || 'unknown';
-    const buildNumber = di?.buildNumber || 'unknown';
-    const issueUrl = `https://github.com/RaufGlasgow/Sorting-History/issues/${issueNumber}`;
-
-    // Reporter Actual behavior, truncated to 500 chars.
-    const fullBehavior = report.description || '';
-    const behavior = fullBehavior.length > 500
-      ? fullBehavior.substring(0, 500) + '...'
-      : fullBehavior;
-
-    const screenshotBlock = screenshotUrl
-      ? `<p><strong>Screenshot:</strong> <a href="${escapeHtml(screenshotUrl)}">${escapeHtml(screenshotUrl)}</a></p>`
-      : '';
-
-    const html = `<!DOCTYPE html>
-<html><head><meta charset="utf-8"></head>
-<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 640px; margin: 0 auto; padding: 20px; color: #222; line-height: 1.5;">
-  <h2 style="margin: 0 0 12px 0;">New bug reported: #${issueNumber}</h2>
-  <p style="margin: 0 0 16px 0;"><a href="${issueUrl}">${issueUrl}</a></p>
-  <table style="border-collapse: collapse; margin-bottom: 16px;">
-    <tr><td style="padding: 4px 12px 4px 0;"><strong>Device</strong></td><td style="padding: 4px 0;">${escapeHtml(device)}</td></tr>
-    <tr><td style="padding: 4px 12px 4px 0;"><strong>iOS</strong></td><td style="padding: 4px 0;">${escapeHtml(ios)}</td></tr>
-    <tr><td style="padding: 4px 12px 4px 0;"><strong>App version</strong></td><td style="padding: 4px 0;">${escapeHtml(appVersion)}</td></tr>
-    <tr><td style="padding: 4px 12px 4px 0;"><strong>Build</strong></td><td style="padding: 4px 0;">${escapeHtml(buildNumber)}</td></tr>
-  </table>
-  <p style="margin: 0 0 6px 0;"><strong>Actual behavior:</strong></p>
-  <pre style="white-space: pre-wrap; background: #f5f5f5; padding: 12px; border-radius: 4px; margin: 0 0 16px 0; font-family: inherit;">${escapeHtml(behavior)}</pre>
-  ${screenshotBlock}
-  <hr style="border: none; border-top: 1px solid #ddd; margin: 24px 0 16px 0;">
-  <p style="color: #666; font-size: 13px; margin: 0;">Approve/Reject buttons return when PIPE-FIX ships. During interim: read the issue, dispatch dev sub-agent, or fix locally.</p>
-</body></html>`;
+    const { subject, html, text } = buildOwnerNotifyEmail(report, issueNumber, screenshotUrl);
 
     const result = await sendOwnerEmail(env, {
       from: 'Sorting History <hello@sortinghistory.com>',
       to: env.OWNER_EMAIL,
       subject,
       html,
+      text,
     });
 
     if (!result.ok) {
