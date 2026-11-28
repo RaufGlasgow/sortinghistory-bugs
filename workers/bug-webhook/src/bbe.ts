@@ -20,6 +20,8 @@
 // Types
 // ---------------------------------------------------------------------------
 
+import { escapeHtml } from './lib/html-escape';
+
 /** Cloudflare D1 row for the bug_bounty_codes table. */
 export interface BountyCodeRow {
   code: string;
@@ -468,7 +470,7 @@ export function renderRewardEmail(inputs: RewardEmailInputs): RenderedEmail {
     <p style="line-height:1.6;">${escapeHtml(para1)}</p>
     <p style="line-height:1.6;">${escapeHtml(para2)}</p>
     <p style="line-height:1.6;">${escapeHtml(para3)}</p>
-    <p style="margin:16px 0 24px;"><a href="${escapeAttr(redeemUrl)}" style="display:inline-block;padding:12px 20px;background:#1a3a4a;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;">${escapeHtml(cta)}</a></p>
+    <p style="margin:16px 0 24px;"><a href="${escapeHtml(redeemUrl)}" style="display:inline-block;padding:12px 20px;background:#1a3a4a;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;">${escapeHtml(cta)}</a></p>
     <div style="background:#fff8e1;border-left:4px solid #d97706;padding:16px 20px;margin:24px 0;border-radius:0 8px 8px 0;">
       <p style="margin:0 0 12px;line-height:1.6;"><strong>${escapeHtml(warningHeading)}</strong></p>
       <p style="margin:0 0 12px;line-height:1.6;">${escapeHtml(warningPara1)}</p>
@@ -507,19 +509,6 @@ export function renderRewardEmail(inputs: RewardEmailInputs): RenderedEmail {
   ].join('\n');
 
   return { subject, html, text };
-}
-
-
-function escapeHtml(v: string): string {
-  return v
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-function escapeAttr(v: string): string {
-  return escapeHtml(v);
 }
 
 // ---------------------------------------------------------------------------
