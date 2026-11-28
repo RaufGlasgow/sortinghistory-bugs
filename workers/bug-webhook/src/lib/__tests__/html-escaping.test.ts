@@ -71,10 +71,12 @@ describe('pipelineConfirmHtml escaping', () => {
       '42\'"><script>x()</script>',
       payload,
       'https://example.com/api/pipeline/approve?a=1&b="><script>y()</script>',
+      'test-nonce',
     );
 
     expect(html).not.toContain('<script>');
-    expect(html).not.toContain('<script');
+    expect(html).not.toContain('onclick');
+    expect(html).toContain('<script nonce="test-nonce">');
     expect(html).toContain('value="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"');
     expect(html).toContain('42&#39;&quot;&gt;&lt;script&gt;x()&lt;/script&gt;');
     expect(html).toContain('action="https://example.com/api/pipeline/approve?a=1&amp;b=&quot;&gt;&lt;script&gt;y()&lt;/script&gt;"');
@@ -128,12 +130,43 @@ describe('GET pipeline handlers auth gate and CSP headers', () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const resp = await worker.fetch(req, createTestEnv({ AUTH_TOKEN: specialToken }) as any, createTestCtx());
     const body = await resp.text();
+    const csp = resp.headers.get('Content-Security-Policy') || '';
 
     expect(resp.status).toBe(200);
-    expect(resp.headers.get('Content-Security-Policy')).toBe(EXPECTED_BASE_CSP);
+    const match = csp.match(/script-src 'nonce-([^']+)'/);
+    expect(match).not.toBeNull();
+    expect(csp).toBe(`${EXPECTED_BASE_CSP}; script-src 'nonce-${match![1]}'`);
     expect(body).toContain('<form');
     expect(body).toContain(`value="${escapeHtml(specialToken)}"`);
-    expect(body).not.toContain('<script');
+    expect(body).toContain(`<script nonce="${match![1]}">`);
+    expect(body).not.toContain('<script>');
+    expect(body).not.toContain('onclick');
+  });
+
+  it.each([
+    '/api/pipeline/approve',
+    '/api/pipeline/reject',
+    '/api/pipeline/comment',
+    '/api/pipeline/redo',
+    '/api/pipeline/review-build',
+    '/api/pipeline/approve-merge',
+    '/api/pipeline/merge',
+  ])('GET %s with valid token uses a nonced script instead of inline onclick for Cancel', async (path) => {
+    const req = new Request(
+      `https://bugs.example.com${path}?issue=42&token=valid-secret-token`,
+      { method: 'GET' },
+    );
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const resp = await worker.fetch(req, createTestEnv() as any, createTestCtx());
+    const body = await resp.text();
+    const csp = resp.headers.get('Content-Security-Policy') || '';
+
+    expect(resp.status).toBe(200);
+    expect(body).not.toContain('onclick');
+    const match = csp.match(/script-src 'nonce-([^']+)'/);
+    expect(match).not.toBeNull();
+    expect(csp).toBe(`${EXPECTED_BASE_CSP}; script-src 'nonce-${match![1]}'`);
+    expect(body).toContain(`<script nonce="${match![1]}">`);
   });
 
   it('GET /api/pipeline/rework with valid token emits matching per-response CSP script nonce', async () => {
@@ -147,6 +180,7 @@ describe('GET pipeline handlers auth gate and CSP headers', () => {
     const csp = resp.headers.get('Content-Security-Policy') || '';
 
     expect(resp.status).toBe(200);
+    expect(body).not.toContain('onclick');
     const match = csp.match(/script-src 'nonce-([^']+)'/);
     expect(match).not.toBeNull();
     expect(csp).toBe(`${EXPECTED_BASE_CSP}; script-src 'nonce-${match![1]}'`);

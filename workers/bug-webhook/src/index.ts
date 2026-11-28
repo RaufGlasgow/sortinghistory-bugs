@@ -767,6 +767,12 @@ function htmlResponse(
   });
 }
 
+function cancelButtonHtml(nonce: string): string {
+  const safeNonce = escapeHtml(nonce);
+  return `<button type="button" class="cancel" id="cancelBtn">Cancel</button>
+<script nonce="${safeNonce}">document.getElementById('cancelBtn')?.addEventListener('click', () => window.close());</script>`;
+}
+
 function pipelinePageHtml(title: string, message: string, isError: boolean = false, nextSteps?: string): string {
   const color = isError ? '#c0392b' : '#8B6914';
   const safeTitle = escapeHtml(title);
@@ -796,7 +802,7 @@ function pipelinePageHtml(title: string, message: string, isError: boolean = fal
 </body></html>`;
 }
 
-export function pipelineConfirmHtml(action: string, issueNumber: string, token: string, actionUrl: string): string {
+export function pipelineConfirmHtml(action: string, issueNumber: string, token: string, actionUrl: string, nonce: string): string {
   const isApprove = action === 'approve';
   const color = isApprove ? '#27ae60' : '#c0392b';
   const verb = isApprove ? 'Approve & Fix' : 'Reject & Close';
@@ -830,12 +836,12 @@ export function pipelineConfirmHtml(action: string, issueNumber: string, token: 
     <input type="hidden" name="issue" value="${safeIssue}">
     <button type="submit">${verb}</button>
   </form>
-  <button class="cancel" onclick="window.close()">Cancel</button>
+  ${cancelButtonHtml(nonce)}
 </div>
 </body></html>`;
 }
 
-function commentFormHtml(issueNumber: string, token: string, actionUrl: string): string {
+function commentFormHtml(issueNumber: string, token: string, actionUrl: string, nonce: string): string {
   const safeIssue = escapeHtml(issueNumber);
   const safeToken = escapeHtml(token);
   const safeActionUrl = escapeHtml(actionUrl);
@@ -864,7 +870,7 @@ function commentFormHtml(issueNumber: string, token: string, actionUrl: string):
     <textarea name="comment" placeholder="Enter your feedback..." required></textarea>
     <button type="submit">Post Comment</button>
   </form>
-  <button class="cancel" onclick="window.close()">Cancel</button>
+  ${cancelButtonHtml(nonce)}
 </div>
 </body></html>`;
 }
@@ -887,7 +893,8 @@ async function handlePipelineAction(request: Request, env: Env, action: string):
       return htmlResponse(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), 400);
     }
     const actionUrl = `${url.origin}/api/pipeline/${action}`;
-    return htmlResponse(pipelineConfirmHtml(action, String(issueNum), token, actionUrl), 200);
+    const nonce = generateCspNonce();
+    return htmlResponse(pipelineConfirmHtml(action, String(issueNum), token, actionUrl, nonce), 200, { scriptNonce: nonce });
   }
 
   // POST = execute the action
@@ -1184,6 +1191,7 @@ async function handlePipelineRedo(request: Request, env: Env): Promise<Response>
     const color = '#22863a';
     const safeActionUrl = escapeHtml(actionUrl);
     const safeToken = escapeHtml(token);
+    const nonce = generateCspNonce();
     return htmlResponse(`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Retry Triage - Issue #${issueNum} - Sorting History</title>
@@ -1208,9 +1216,9 @@ async function handlePipelineRedo(request: Request, env: Env): Promise<Response>
     <input type="hidden" name="issue" value="${issueNum}">
     <button type="submit">Retry Triage</button>
   </form>
-  <button class="cancel" onclick="window.close()">Cancel</button>
+  ${cancelButtonHtml(nonce)}
 </div>
-</body></html>`, 200);
+</body></html>`, 200, { scriptNonce: nonce });
   }
 
   // POST = dispatch triage retry
@@ -1345,7 +1353,8 @@ async function handlePipelineComment(request: Request, env: Env): Promise<Respon
     }
 
     const actionUrl = `${url.origin}/api/pipeline/comment`;
-    return htmlResponse(commentFormHtml(String(issueNum), token, actionUrl), 200);
+    const nonce = generateCspNonce();
+    return htmlResponse(commentFormHtml(String(issueNum), token, actionUrl, nonce), 200, { scriptNonce: nonce });
   }
 
   // POST = post comment to GitHub
@@ -1521,7 +1530,7 @@ function reworkFormHtml(issueNumber: string, token: string, actionUrl: string, n
     <textarea name="guidance" id="guidance" placeholder="e.g. This is a gameplay bug — epic mode doesn't filter events to the selected category..."></textarea>
     <button type="submit">Reclassify &amp; Dispatch</button>
   </form>
-  <button type="button" class="cancel" id="cancelBtn">Cancel</button>
+  ${cancelButtonHtml(nonce)}
 </div>
 <script nonce="${safeNonce}">
   // Make guidance required only when no classification is selected (re-triage path)
@@ -1536,7 +1545,6 @@ function reworkFormHtml(issueNumber: string, token: string, actionUrl: string, n
   }
   sel.addEventListener('change', updateRequired);
   updateRequired();
-  document.getElementById('cancelBtn').addEventListener('click', () => window.close());
 </script>
 </body></html>`;
 }
@@ -1884,7 +1892,7 @@ async function dispatchRepositoryEvent(
 // PIPE-011 AC-8/AC-9: Review Build - build + upload to TestFlight (Empty Cup)
 // ---------------------------------------------------------------------------
 
-function reviewBuildConfirmHtml(issueNumber: string, token: string, actionUrl: string): string {
+function reviewBuildConfirmHtml(issueNumber: string, token: string, actionUrl: string, nonce: string): string {
   const safeIssue = escapeHtml(issueNumber);
   const safeToken = escapeHtml(token);
   const safeActionUrl = escapeHtml(actionUrl);
@@ -1913,7 +1921,7 @@ function reviewBuildConfirmHtml(issueNumber: string, token: string, actionUrl: s
     <input type="hidden" name="issue" value="${safeIssue}">
     <button type="submit">Confirm: Build &amp; Send to TestFlight</button>
   </form>
-  <button class="cancel" onclick="window.close()">Cancel</button>
+  ${cancelButtonHtml(nonce)}
   <div class="note">Build takes ~15-20 minutes. You will receive an email when the TestFlight build is ready.</div>
 </div>
 </body></html>`;
@@ -1937,7 +1945,8 @@ async function handleReviewBuild(request: Request, env: Env): Promise<Response> 
       return htmlResponse(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), 400);
     }
     const actionUrl = `${url.origin}/api/pipeline/review-build`;
-    return htmlResponse(reviewBuildConfirmHtml(String(issueNum), token, actionUrl), 200);
+    const nonce = generateCspNonce();
+    return htmlResponse(reviewBuildConfirmHtml(String(issueNum), token, actionUrl, nonce), 200, { scriptNonce: nonce });
   }
 
   // POST = dispatch review-build event
@@ -2042,7 +2051,7 @@ async function handleReviewBuild(request: Request, env: Env): Promise<Response> 
 // PIPE-011 AC-15: Approve Merge - merge PR to main after device testing
 // ---------------------------------------------------------------------------
 
-function approveMergeConfirmHtml(issueNumber: string, token: string, actionUrl: string): string {
+function approveMergeConfirmHtml(issueNumber: string, token: string, actionUrl: string, nonce: string): string {
   const safeIssue = escapeHtml(issueNumber);
   const safeToken = escapeHtml(token);
   const safeActionUrl = escapeHtml(actionUrl);
@@ -2070,7 +2079,7 @@ function approveMergeConfirmHtml(issueNumber: string, token: string, actionUrl: 
     <input type="hidden" name="issue" value="${safeIssue}">
     <button type="submit">Confirm: Merge to Main</button>
   </form>
-  <button class="cancel" onclick="window.close()">Cancel</button>
+  ${cancelButtonHtml(nonce)}
 </div>
 </body></html>`;
 }
@@ -2093,7 +2102,8 @@ async function handleApproveMerge(request: Request, env: Env): Promise<Response>
       return htmlResponse(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), 400);
     }
     const actionUrl = `${url.origin}/api/pipeline/approve-merge`;
-    return htmlResponse(approveMergeConfirmHtml(String(issueNum), token, actionUrl), 200);
+    const nonce = generateCspNonce();
+    return htmlResponse(approveMergeConfirmHtml(String(issueNum), token, actionUrl, nonce), 200, { scriptNonce: nonce });
   }
 
   // POST = dispatch approve-merge event
@@ -2194,7 +2204,7 @@ async function handleApproveMerge(request: Request, env: Env): Promise<Response>
   return htmlResponse(pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true), 405);
 }
 
-function mergeConfirmHtml(issueNumber: string, token: string, actionUrl: string): string {
+function mergeConfirmHtml(issueNumber: string, token: string, actionUrl: string, nonce: string): string {
   const safeIssue = escapeHtml(issueNumber);
   const safeToken = escapeHtml(token);
   const safeActionUrl = escapeHtml(actionUrl);
@@ -2222,7 +2232,7 @@ function mergeConfirmHtml(issueNumber: string, token: string, actionUrl: string)
     <input type="hidden" name="issue" value="${safeIssue}">
     <button type="submit">Merge Fix</button>
   </form>
-  <button class="cancel" onclick="window.close()">Cancel</button>
+  ${cancelButtonHtml(nonce)}
 </div>
 </body></html>`;
 }
@@ -2245,7 +2255,8 @@ async function handleMerge(request: Request, env: Env): Promise<Response> {
       return htmlResponse(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), 400);
     }
     const actionUrl = `${url.origin}/api/pipeline/merge`;
-    return htmlResponse(mergeConfirmHtml(String(issueNum), token, actionUrl), 200);
+    const nonce = generateCspNonce();
+    return htmlResponse(mergeConfirmHtml(String(issueNum), token, actionUrl, nonce), 200, { scriptNonce: nonce });
   }
 
   // POST = execute the merge
