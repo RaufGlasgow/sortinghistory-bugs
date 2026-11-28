@@ -128,19 +128,74 @@ describe('buildOwnerNotifyEmail', () => {
     expect(multiLine.html).toContain('Line one<br>Line two<br>Line three');
   });
 
-  it('enforces the ASCII-only, 80-char cut, and "(no title)" subject rules', () => {
-    const nonAscii = buildOwnerNotifyEmail(
-      { description: 'Caf\u00e9 bug \u2014 crash \ud83d\ude80' },
-      10,
-    );
-    expect(nonAscii.subject).toBe('[Sorting History bug #10] Caf? bug ? crash ??');
+  describe('subject formatting', () => {
+    it('strips leading bracket tags and keeps only the first sentence', () => {
+      const email = buildOwnerNotifyEmail(
+        { description: '[TEST 2026-11-28] New email design check. Not a real bug.' },
+        768,
+      );
+      expect(email.subject).toBe('Bug report #768: New email design check.');
 
-    const longDesc = '1234567890'.repeat(10); // 100 chars
-    const cut = buildOwnerNotifyEmail({ description: longDesc }, 11);
-    expect(cut.subject).toBe(`[Sorting History bug #11] ${longDesc.substring(0, 77)}...`);
-    expect(cut.subject.slice('[Sorting History bug #11] '.length).length).toBe(80);
+      const multiTag = buildOwnerNotifyEmail(
+        { description: '[TEST] [Bug] Button did not respond! Tried twice.' },
+        769,
+      );
+      expect(multiTag.subject).toBe('Bug report #769: Button did not respond!');
+    });
 
-    const empty = buildOwnerNotifyEmail({ description: '   \n\t  ' }, 12);
-    expect(empty.subject).toBe('[Sorting History bug #12] (no title)');
+    it('truncates long subjects at the last word boundary within 50 code points with an ellipsis', () => {
+      const email = buildOwnerNotifyEmail(
+        {
+          description:
+            'It took one of my freezes, but I finished the game one minute before midnight',
+        },
+        626,
+      );
+      expect(email.subject).toBe(
+        'Bug report #626: It took one of my freezes, but I finished the…',
+      );
+
+      const noSpaces = buildOwnerNotifyEmail(
+        { description: '1234567890'.repeat(6) },
+        627,
+      );
+      expect(noSpaces.subject).toBe(`Bug report #627: ${'1234567890'.repeat(5)}…`);
+    });
+
+    it('preserves non-ASCII characters (Japanese, Russian, accents, emoji) without splitting code points', () => {
+      const japanese = buildOwnerNotifyEmail(
+        { description: 'ゲーム中にタイマーが止まりました。' },
+        10,
+      );
+      expect(japanese.subject).toBe('Bug report #10: ゲーム中にタイマーが止まりました。');
+      expect(japanese.subject).not.toContain('?');
+
+      const emojiCut = buildOwnerNotifyEmail(
+        { description: `${'あ'.repeat(49)}🚀extra` },
+        11,
+      );
+      expect(emojiCut.subject).toBe(`Bug report #11: ${'あ'.repeat(49)}🚀…`);
+    });
+
+    it('uses bare "Bug report #<n>" for empty or tag-only descriptions', () => {
+      const empty = buildOwnerNotifyEmail({ description: '' }, 5);
+      expect(empty.subject).toBe('Bug report #5');
+
+      const whitespace = buildOwnerNotifyEmail({ description: '   \n\t  ' }, 6);
+      expect(whitespace.subject).toBe('Bug report #6');
+
+      const tagOnly = buildOwnerNotifyEmail({ description: '[TEST 2026-11-28]' }, 7);
+      expect(tagOnly.subject).toBe('Bug report #7');
+    });
+
+    it('uses only the first sentence for multi-line descriptions', () => {
+      const multiLine = buildOwnerNotifyEmail(
+        {
+          description: 'Score reset after resuming.\nI was on round 8.\nPlease fix.',
+        },
+        12,
+      );
+      expect(multiLine.subject).toBe('Bug report #12: Score reset after resuming.');
+    });
   });
 });

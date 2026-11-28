@@ -22,7 +22,36 @@ export interface OwnerNotifyEmail {
 const APP_ICON_URL = 'https://sortinghistory.com/images/app-icon.png';
 const GITHUB_ISSUES_BASE_URL = 'https://github.com/RaufGlasgow/Sorting-History/issues';
 const DESCRIPTION_MAX_LENGTH = 500;
+const SUBJECT_MAX_CHARS = 50;
 const NOT_SENT = 'Not sent';
+
+function buildSubjectSnippet(description: string): string {
+  let snippet = description.replace(/\s+/g, ' ').trim();
+  snippet = snippet.replace(/^(?:\[[^\]]*\]\s*)+/, '').trim();
+
+  if (!snippet) {
+    return '';
+  }
+
+  const sentenceMatch = snippet.match(/[.!?。](?=\s|$)/);
+  if (sentenceMatch && sentenceMatch.index !== undefined) {
+    snippet = snippet.slice(0, sentenceMatch.index + 1);
+  }
+
+  const chars = Array.from(snippet);
+  if (chars.length > SUBJECT_MAX_CHARS) {
+    const head = chars.slice(0, SUBJECT_MAX_CHARS);
+    const lastSpace = head.lastIndexOf(' ');
+    if (lastSpace > 0) {
+      const trimmed = head.slice(0, lastSpace).join('').replace(/[\p{P}\s]+$/u, '');
+      snippet = `${trimmed || head.join('')}…`;
+    } else {
+      snippet = `${head.join('')}…`;
+    }
+  }
+
+  return snippet;
+}
 
 function formatDevice(model?: string, osVersion?: string): string {
   const cleanModel = model?.trim();
@@ -66,13 +95,10 @@ export function buildOwnerNotifyEmail(
   issueNumber: number,
   screenshotUrl?: string,
 ): OwnerNotifyEmail {
-  // AC3: ASCII-only subject, title truncated to 80 chars.
-  const rawTitle = (report.description || '').replace(/[\r\n]+/g, ' ').trim();
-  const asciiTitle = rawTitle.replace(/[^\x20-\x7E]/g, '?');
-  const truncatedTitle = asciiTitle.length > 80
-    ? asciiTitle.substring(0, 77) + '...'
-    : asciiTitle;
-  const subject = `[Sorting History bug #${issueNumber}] ${truncatedTitle || '(no title)'}`;
+  const snippet = buildSubjectSnippet(report.description || '');
+  const subject = snippet
+    ? `Bug report #${issueNumber}: ${snippet}`
+    : `Bug report #${issueNumber}`;
 
   const issueUrl = `${GITHUB_ISSUES_BASE_URL}/${issueNumber}`;
 
