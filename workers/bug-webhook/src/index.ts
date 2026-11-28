@@ -10,6 +10,7 @@
  */
 
 import { truncateDescription, WORKER_LABEL_TO_SDK_CLASSIFICATION } from './utils';
+import { escapeHtml } from './lib/html-escape';
 import { sendOwnerEmail } from './lib/send-owner-email';
 import {
   initSchemaAndImport as bbeInitSchemaAndImport,
@@ -37,6 +38,7 @@ interface Env {
   RESEND_API_KEY: string;    // FR-160: Resend API key for thank-you emails
   OWNER_EMAIL: string;       // Story 5.2: Owner email for digest failure alerts
   USE_AGENT_PIPELINE?: string; // PIPE-SDK-4: When truthy, dispatch agent-triage alongside old analyze. Default: "true"
+  TRIAGE_DISPATCH?: string;    // PIPE-DISPATCH-PENDING-FALSE-STUCK-WHILE-FROZEN-001: "off" while triage is PIPE-FROZEN
 
   // BBE-002: Bug bounty reward email automation (ported from private repo)
   BBE_DB?: D1Database;                     // Cloudflare D1 binding for bug_bounty_codes
@@ -629,7 +631,17 @@ async function createGitHubIssue(
 // This bypasses private repo Actions entirely (minutes exhausted)
 // C3 fix: retry dispatch + label fallback on failure
 // PIPE-SDK-4: Also dispatches agent-triage when USE_AGENT_PIPELINE is enabled
-async function dispatchAnalysis(env: Env, issueNumber: number): Promise<void> {
+export async function dispatchAnalysis(env: Env, issueNumber: number): Promise<void> {
+  // PIPE-DISPATCH-PENDING-FALSE-STUCK-WHILE-FROZEN-001: while triage is
+  // PIPE-FROZEN no workflow listens for the 'analyze' / 'agent-triage'
+  // repository_dispatch events, so a dispatch cannot do anything. Attempting
+  // it anyway 401s on the expired BUGS_REPO_PAT and labels every new bug
+  // dispatch-pending, which the digest then counts as "stuck".
+  if (env.TRIAGE_DISPATCH === 'off') {
+    console.log(`Triage dispatch off (PIPE-FREEZE) - not dispatching issue #${issueNumber}`);
+    return;
+  }
+
   if (!env.BUGS_REPO_PAT || !env.BUGS_REPO) {
     console.error('BUGS_REPO_PAT or BUGS_REPO not configured - skipping dispatch');
     return;
@@ -729,13 +741,41 @@ async function dispatchAnalysis(env: Env, issueNumber: number): Promise<void> {
 
 // --- Pipeline email action handlers ---
 
-function escapeHtmlSafe(str: string): string {
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const BASE_HTML_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+function generateCspNonce(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return btoa(String.fromCharCode(...bytes));
+}
+
+function htmlResponse(
+  body: string | null,
+  status: number = 200,
+  options?: { scriptNonce?: string },
+): Response {
+  const csp = options?.scriptNonce
+    ? `${BASE_HTML_CSP}; script-src 'nonce-${options.scriptNonce}'`
+    : BASE_HTML_CSP;
+  return new Response(body, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': csp,
+    },
+  });
+}
+
+function cancelButtonHtml(nonce: string): string {
+  const safeNonce = escapeHtml(nonce);
+  return `<button type="button" class="cancel" id="cancelBtn">Cancel</button>
+<script nonce="${safeNonce}">document.getElementById('cancelBtn')?.addEventListener('click', () => window.close());</script>`;
 }
 
 function pipelinePageHtml(title: string, message: string, isError: boolean = false, nextSteps?: string): string {
   const color = isError ? '#c0392b' : '#8B6914';
-  const safeTitle = escapeHtmlSafe(title);
+  const safeTitle = escapeHtml(title);
   const nextStepsHtml = nextSteps
     ? `<div class="next-steps"><strong>Next steps:</strong> ${nextSteps}</div>`
     : '';
@@ -762,16 +802,19 @@ function pipelinePageHtml(title: string, message: string, isError: boolean = fal
 </body></html>`;
 }
 
-function pipelineConfirmHtml(action: string, issueNumber: string, token: string, actionUrl: string): string {
+export function pipelineConfirmHtml(action: string, issueNumber: string, token: string, actionUrl: string, nonce: string): string {
   const isApprove = action === 'approve';
   const color = isApprove ? '#27ae60' : '#c0392b';
   const verb = isApprove ? 'Approve & Fix' : 'Reject & Close';
+  const safeIssue = escapeHtml(issueNumber);
+  const safeToken = escapeHtml(token);
+  const safeActionUrl = escapeHtml(actionUrl);
   const desc = isApprove
-    ? `This will trigger the automated fix pipeline for issue #${issueNumber}.`
-    : `This will close issue #${issueNumber} as not planned.`;
+    ? `This will trigger the automated fix pipeline for issue #${safeIssue}.`
+    : `This will close issue #${safeIssue} as not planned.`;
   return `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${verb} Issue #${issueNumber} - Sorting History</title>
+<title>${verb} Issue #${safeIssue} - Sorting History</title>
 <style>
   body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;background:#1a1a2e;color:#e0e0e0}
   .card{background:#16213e;border-radius:16px;padding:40px;max-width:480px;text-align:center;box-shadow:0 8px 32px rgba(0,0,0,.3)}
@@ -786,22 +829,25 @@ function pipelineConfirmHtml(action: string, issueNumber: string, token: string,
 <div class="card">
   <img class="icon" src="https://sortinghistory.com/images/app-icon.png" alt="Sorting History">
   <h1>${verb}</h1>
-  <div class="issue">Issue #${issueNumber}</div>
+  <div class="issue">Issue #${safeIssue}</div>
   <p>${desc}</p>
-  <form method="POST" action="${actionUrl}">
-    <input type="hidden" name="token" value="${token}">
-    <input type="hidden" name="issue" value="${issueNumber}">
+  <form method="POST" action="${safeActionUrl}">
+    <input type="hidden" name="token" value="${safeToken}">
+    <input type="hidden" name="issue" value="${safeIssue}">
     <button type="submit">${verb}</button>
   </form>
-  <button class="cancel" onclick="window.close()">Cancel</button>
+  ${cancelButtonHtml(nonce)}
 </div>
 </body></html>`;
 }
 
-function commentFormHtml(issueNumber: string, token: string, actionUrl: string): string {
+function commentFormHtml(issueNumber: string, token: string, actionUrl: string, nonce: string): string {
+  const safeIssue = escapeHtml(issueNumber);
+  const safeToken = escapeHtml(token);
+  const safeActionUrl = escapeHtml(actionUrl);
   return `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Comment on Issue #${issueNumber} - Sorting History</title>
+<title>Comment on Issue #${safeIssue} - Sorting History</title>
 <style>
   body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;background:#1a1a2e;color:#e0e0e0}
   .card{background:#16213e;border-radius:16px;padding:40px;max-width:520px;width:100%;text-align:center;box-shadow:0 8px 32px rgba(0,0,0,.3)}
@@ -817,14 +863,14 @@ function commentFormHtml(issueNumber: string, token: string, actionUrl: string):
 <div class="card">
   <img class="icon" src="https://sortinghistory.com/images/app-icon.png" alt="Sorting History">
   <h1>Add Comment</h1>
-  <div class="issue">Issue #${issueNumber}</div>
-  <form method="POST" action="${actionUrl}">
-    <input type="hidden" name="token" value="${token}">
-    <input type="hidden" name="issue" value="${issueNumber}">
+  <div class="issue">Issue #${safeIssue}</div>
+  <form method="POST" action="${safeActionUrl}">
+    <input type="hidden" name="token" value="${safeToken}">
+    <input type="hidden" name="issue" value="${safeIssue}">
     <textarea name="comment" placeholder="Enter your feedback..." required></textarea>
     <button type="submit">Post Comment</button>
   </form>
-  <button class="cancel" onclick="window.close()">Cancel</button>
+  ${cancelButtonHtml(nonce)}
 </div>
 </body></html>`;
 }
@@ -836,21 +882,19 @@ async function handlePipelineAction(request: Request, env: Env, action: string):
   if (request.method === 'GET') {
     const token = url.searchParams.get('token') || '';
     const issueNumber = url.searchParams.get('issue') || '';
-    if (!token || !issueNumber) {
-      return new Response(pipelinePageHtml('Invalid Link', 'Missing token or issue number.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+    if (!env.AUTH_TOKEN || token !== env.AUTH_TOKEN) {
+      return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 403);
+    }
+    if (!issueNumber) {
+      return htmlResponse(pipelinePageHtml('Invalid Link', 'Missing token or issue number.', true), 400);
     }
     const issueNum = parseInt(issueNumber, 10);
     if (isNaN(issueNum)) {
-      return new Response(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), 400);
     }
     const actionUrl = `${url.origin}/api/pipeline/${action}`;
-    return new Response(pipelineConfirmHtml(action, String(issueNum), token, actionUrl), {
-      status: 200, headers: { 'Content-Type': 'text/html' },
-    });
+    const nonce = generateCspNonce();
+    return htmlResponse(pipelineConfirmHtml(action, String(issueNum), token, actionUrl, nonce), 200, { scriptNonce: nonce });
   }
 
   // POST = execute the action
@@ -860,34 +904,27 @@ async function handlePipelineAction(request: Request, env: Env, action: string):
     const issueNumber = formData.get('issue') as string || '';
 
     if (!env.AUTH_TOKEN || token !== env.AUTH_TOKEN) {
-      return new Response(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), {
-        status: 403, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 403);
     }
 
     if (!issueNumber) {
-      return new Response(pipelinePageHtml('Error', 'Missing issue number.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Error', 'Missing issue number.', true), 400);
     }
 
     const issueNum = parseInt(issueNumber, 10);
     if (isNaN(issueNum)) {
-      return new Response(
-        pipelinePageHtml('Error', 'Invalid issue number.', true),
-        { status: 400, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Error', 'Invalid issue number.', true), 400);
     }
 
     // Require PIPELINE_KV — hard error if not bound
     if (!env.PIPELINE_KV) {
-      return new Response(
+      return htmlResponse(
         pipelinePageHtml(
           'Configuration Error',
           'PIPELINE_KV namespace is not bound. Contact the system owner.',
           true,
         ),
-        { status: 500, headers: { 'Content-Type': 'text/html' } },
+        500,
       );
     }
 
@@ -907,37 +944,37 @@ async function handlePipelineAction(request: Request, env: Env, action: string):
       }
       if (hasFailed) {
         // Pipeline already failed — don't re-dispatch, show Download or Cancel
-        const fixLocallyUrl = `${url.origin}/api/pipeline/fix-locally?issue=${issueNum}&token=${token}`;
-        const rejectUrl = `${url.origin}/api/pipeline/reject?issue=${issueNum}&token=${token}`;
-        return new Response(
+        const fixLocallyUrl = `${url.origin}/api/pipeline/fix-locally?issue=${encodeURIComponent(String(issueNum))}&token=${encodeURIComponent(token)}`;
+        const rejectUrl = `${url.origin}/api/pipeline/reject?issue=${encodeURIComponent(String(issueNum))}&token=${encodeURIComponent(token)}`;
+        return htmlResponse(
           pipelinePageHtml(
             'Pipeline Could Not Auto-Fix This Issue',
-            `<p>The automated pipeline already attempted to fix issue #${issueNumber} but <strong>failed</strong>. Re-running it will produce the same result.</p>
+            `<p>The automated pipeline already attempted to fix issue #${escapeHtml(issueNumber)} but <strong>failed</strong>. Re-running it will produce the same result.</p>
             <p>Choose one:</p>
             <div style="margin:20px 0;">
-              <a href="${fixLocallyUrl}" style="display:inline-block;padding:12px 24px;background:#0366d6;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;margin-right:12px;">Download &amp; Fix Locally</a>
-              <a href="${rejectUrl}" style="display:inline-block;padding:12px 24px;background:#cb2431;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;">Cancel &amp; Close Issue</a>
+              <a href="${escapeHtml(fixLocallyUrl)}" style="display:inline-block;padding:12px 24px;background:#0366d6;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;margin-right:12px;">Download &amp; Fix Locally</a>
+              <a href="${escapeHtml(rejectUrl)}" style="display:inline-block;padding:12px 24px;background:#cb2431;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;">Cancel &amp; Close Issue</a>
             </div>
             <p style="color:#666;font-size:14px;">Download gives you the full issue context to fix in Claude Code. Cancel closes the issue permanently.</p>`,
           ),
-          { status: 200, headers: { 'Content-Type': 'text/html' } },
+          200,
         );
       } else {
-        return new Response(
+        return htmlResponse(
           pipelinePageHtml(
             'Already Processed',
-            `Approve for issue #${issueNumber} has already been triggered. Check your email for the result.`,
+            `Approve for issue #${escapeHtml(issueNumber)} has already been triggered. Check your email for the result.`,
           ),
-          { status: 409, headers: { 'Content-Type': 'text/html' } },
+          409,
         );
       }
     } else if (existing) {
-      return new Response(
+      return htmlResponse(
         pipelinePageHtml(
           'Already Processed',
-          `Reject for issue #${issueNumber} has already been triggered. Check your email for the result.`,
+          `Reject for issue #${escapeHtml(issueNumber)} has already been triggered. Check your email for the result.`,
         ),
-        { status: 409, headers: { 'Content-Type': 'text/html' } },
+        409,
       );
     }
 
@@ -980,9 +1017,7 @@ async function handlePipelineAction(request: Request, env: Env, action: string):
           if (!dispatchResp.ok && dispatchResp.status !== 204) {
             const errText = await dispatchResp.text();
             console.error(`PIPE-SDK-4: agent-fix dispatch failed: ${dispatchResp.status} ${errText}`);
-            return new Response(pipelinePageHtml('Dispatch Failed', `Could not trigger agent-fix pipeline: ${dispatchResp.status}`, true), {
-              status: 502, headers: { 'Content-Type': 'text/html' },
-            });
+            return htmlResponse(pipelinePageHtml('Dispatch Failed', `Could not trigger agent-fix pipeline: ${dispatchResp.status}`, true), 502);
           }
 
           // Record in KV for idempotency (24h TTL)
@@ -1015,9 +1050,7 @@ async function handlePipelineAction(request: Request, env: Env, action: string):
           // Story 1.6: Record training verdict (fire-and-forget)
           dispatchTrainingVerdict(env, issueNumber, 'approved').catch(() => {});
 
-          return new Response(pipelinePageHtml('Fix Pipeline Triggered', `Issue #${issueNumber} has been approved. The agent-fix pipeline is now running.`, false, 'You will receive an email when the fix is ready for review.'), {
-            status: 200, headers: { 'Content-Type': 'text/html' },
-          });
+          return htmlResponse(pipelinePageHtml('Fix Pipeline Triggered', `Issue #${escapeHtml(issueNumber)} has been approved. The agent-fix pipeline is now running.`, false, 'You will receive an email when the fix is ready for review.'), 200);
 
         } else {
           // ── Gate 2: PR exists → merge it ──
@@ -1039,9 +1072,7 @@ async function handlePipelineAction(request: Request, env: Env, action: string):
           if (!mergeResp.ok) {
             const errText = await mergeResp.text();
             console.error(`PIPE-SDK-4: PR merge failed: ${mergeResp.status} ${errText}`);
-            return new Response(pipelinePageHtml('Merge Failed', `Could not merge PR #${pr.number}: ${mergeResp.status}. The PR may have merge conflicts or failing checks.`, true), {
-              status: 502, headers: { 'Content-Type': 'text/html' },
-            });
+            return htmlResponse(pipelinePageHtml('Merge Failed', `Could not merge PR #${escapeHtml(String(pr.number))}: ${mergeResp.status}. The PR may have merge conflicts or failing checks.`, true), 502);
           }
 
           // Close the issue
@@ -1065,9 +1096,7 @@ async function handlePipelineAction(request: Request, env: Env, action: string):
             merged_at: new Date().toISOString(),
           }), { expirationTtl: 86400 * 7 });
 
-          return new Response(pipelinePageHtml('Fix Merged', `PR #${pr.number} has been merged. Issue #${issueNumber} closed.`, false, 'The fix is now on main.'), {
-            status: 200, headers: { 'Content-Type': 'text/html' },
-          });
+          return htmlResponse(pipelinePageHtml('Fix Merged', `PR #${escapeHtml(String(pr.number))} has been merged. Issue #${escapeHtml(issueNumber)} closed.`, false, 'The fix is now on main.'), 200);
         }
 
       } else if (action === 'reject') {
@@ -1116,9 +1145,7 @@ async function handlePipelineAction(request: Request, env: Env, action: string):
         if (!closeResp.ok) {
           const errText = await closeResp.text();
           console.error(`Pipeline reject close failed: ${closeResp.status} ${errText}`);
-          return new Response(pipelinePageHtml('Close Failed', `Could not close issue #${issueNumber}: ${closeResp.status}`, true), {
-            status: 502, headers: { 'Content-Type': 'text/html' },
-          });
+          return htmlResponse(pipelinePageHtml('Close Failed', `Could not close issue #${escapeHtml(issueNumber)}: ${closeResp.status}`, true), 502);
         }
 
         // Record in KV for idempotency (24h TTL)
@@ -1131,22 +1158,16 @@ async function handlePipelineAction(request: Request, env: Env, action: string):
         // Story 1.6: Record training verdict (fire-and-forget)
         dispatchTrainingVerdict(env, issueNumber, 'rejected').catch(() => {});
 
-        const prNote = pr ? ` PR #${pr.number} closed and branch deleted.` : '';
-        return new Response(pipelinePageHtml('Issue Rejected', `Issue #${issueNumber} has been rejected and closed.${prNote}`, false, 'This issue has been closed and will not appear in future digests.'), {
-          status: 200, headers: { 'Content-Type': 'text/html' },
-        });
+        const prNote = pr ? ` PR #${escapeHtml(String(pr.number))} closed and branch deleted.` : '';
+        return htmlResponse(pipelinePageHtml('Issue Rejected', `Issue #${escapeHtml(issueNumber)} has been rejected and closed.${prNote}`, false, 'This issue has been closed and will not appear in future digests.'), 200);
       }
     } catch (error) {
       console.error(`Pipeline ${action} error:`, error);
-      return new Response(pipelinePageHtml('Error', `An unexpected error occurred: ${error}`, true), {
-        status: 500, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Error', `An unexpected error occurred: ${escapeHtml(String(error))}`, true), 500);
     }
   }
 
-  return new Response(pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true), {
-    status: 405, headers: { 'Content-Type': 'text/html' },
-  });
+  return htmlResponse(pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true), 405);
 }
 
 async function handlePipelineRedo(request: Request, env: Env): Promise<Response> {
@@ -1156,20 +1177,22 @@ async function handlePipelineRedo(request: Request, env: Env): Promise<Response>
   if (request.method === 'GET') {
     const token = url.searchParams.get('token') || '';
     const issueNumber = url.searchParams.get('issue') || '';
-    if (!token || !issueNumber) {
-      return new Response(pipelinePageHtml('Invalid Link', 'Missing token or issue number.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+    if (!env.AUTH_TOKEN || token !== env.AUTH_TOKEN) {
+      return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 403);
+    }
+    if (!issueNumber) {
+      return htmlResponse(pipelinePageHtml('Invalid Link', 'Missing token or issue number.', true), 400);
     }
     const issueNum = parseInt(issueNumber, 10);
     if (isNaN(issueNum)) {
-      return new Response(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), 400);
     }
     const actionUrl = `${url.origin}/api/pipeline/redo`;
     const color = '#22863a';
-    return new Response(`<!DOCTYPE html>
+    const safeActionUrl = escapeHtml(actionUrl);
+    const safeToken = escapeHtml(token);
+    const nonce = generateCspNonce();
+    return htmlResponse(`<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Retry Triage - Issue #${issueNum} - Sorting History</title>
 <style>
@@ -1188,16 +1211,14 @@ async function handlePipelineRedo(request: Request, env: Env): Promise<Response>
   <h1>Retry Triage</h1>
   <div class="issue">Issue #${issueNum}</div>
   <p>This will re-run the AI triage pipeline for issue #${issueNum}.</p>
-  <form method="POST" action="${actionUrl}">
-    <input type="hidden" name="token" value="${token}">
+  <form method="POST" action="${safeActionUrl}">
+    <input type="hidden" name="token" value="${safeToken}">
     <input type="hidden" name="issue" value="${issueNum}">
     <button type="submit">Retry Triage</button>
   </form>
-  <button class="cancel" onclick="window.close()">Cancel</button>
+  ${cancelButtonHtml(nonce)}
 </div>
-</body></html>`, {
-      status: 200, headers: { 'Content-Type': 'text/html' },
-    });
+</body></html>`, 200, { scriptNonce: nonce });
   }
 
   // POST = dispatch triage retry
@@ -1207,22 +1228,16 @@ async function handlePipelineRedo(request: Request, env: Env): Promise<Response>
     const issueNumber = formData.get('issue') as string || '';
 
     if (!env.AUTH_TOKEN || token !== env.AUTH_TOKEN) {
-      return new Response(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), {
-        status: 403, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 403);
     }
 
     if (!issueNumber) {
-      return new Response(pipelinePageHtml('Error', 'Missing issue number.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Error', 'Missing issue number.', true), 400);
     }
 
     const issueNum = parseInt(issueNumber, 10);
     if (isNaN(issueNum)) {
-      return new Response(pipelinePageHtml('Error', 'Invalid issue number.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Error', 'Invalid issue number.', true), 400);
     }
 
     // Remove triage-failed label before retrying
@@ -1282,19 +1297,13 @@ async function handlePipelineRedo(request: Request, env: Env): Promise<Response>
     if (!dispatchResp.ok && dispatchResp.status !== 204) {
       const errText = await dispatchResp.text();
       console.error(`Redo triage dispatch failed: ${dispatchResp.status} ${errText}`);
-      return new Response(pipelinePageHtml('Dispatch Failed', `Could not trigger triage retry: ${dispatchResp.status}`, true), {
-        status: 502, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Dispatch Failed', `Could not trigger triage retry: ${dispatchResp.status}`, true), 502);
     }
 
-    return new Response(pipelinePageHtml('Triage Retry Triggered', `Issue #${issueNumber} has been resubmitted for AI triage. You will receive an email when analysis is complete.`, false, 'Triage has been re-triggered. Check your next digest for the new classification.'), {
-      status: 200, headers: { 'Content-Type': 'text/html' },
-    });
+    return htmlResponse(pipelinePageHtml('Triage Retry Triggered', `Issue #${escapeHtml(issueNumber)} has been resubmitted for AI triage. You will receive an email when analysis is complete.`, false, 'Triage has been re-triggered. Check your next digest for the new classification.'), 200);
   }
 
-  return new Response(pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true), {
-    status: 405, headers: { 'Content-Type': 'text/html' },
-  });
+  return htmlResponse(pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true), 405);
 }
 
 async function handlePipelineComment(request: Request, env: Env): Promise<Response> {
@@ -1304,20 +1313,19 @@ async function handlePipelineComment(request: Request, env: Env): Promise<Respon
   if (request.method === 'GET') {
     const token = url.searchParams.get('token') || '';
     const issueNumber = url.searchParams.get('issue') || '';
-    if (!token || !issueNumber) {
-      return new Response(pipelinePageHtml('Invalid Link', 'Missing token or issue number.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+    if (!env.AUTH_TOKEN || token !== env.AUTH_TOKEN) {
+      return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 403);
+    }
+    if (!issueNumber) {
+      return htmlResponse(pipelinePageHtml('Invalid Link', 'Missing token or issue number.', true), 400);
     }
     const issueNum = parseInt(issueNumber, 10);
     if (isNaN(issueNum)) {
-      return new Response(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), 400);
     }
 
     // Story 3.9: Guard — if reporter has no contact email, don't show comment form
-    if (env.AUTH_TOKEN && token === env.AUTH_TOKEN && env.GITHUB_TOKEN) {
+    if (env.GITHUB_TOKEN) {
       try {
         const issueResp = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/issues/${issueNum}`, {
           headers: {
@@ -1332,13 +1340,11 @@ async function handlePipelineComment(request: Request, env: Env): Promise<Respon
           const issueBody = (issueData?.body as string) || '';
           const hasEmail = /\*\*Contact Email:\*\*\s*\S+@\S+/.test(issueBody);
           if (!hasEmail) {
-            const fixLocallyUrl = `${url.origin}/api/pipeline/fix-locally?issue=${issueNum}&token=${token}`;
-            return new Response(pipelinePageHtml(
+            const fixLocallyUrl = `${url.origin}/api/pipeline/fix-locally?issue=${encodeURIComponent(String(issueNum))}&token=${encodeURIComponent(token)}`;
+            return htmlResponse(pipelinePageHtml(
               'Reporter Unreachable',
-              `This issue has no contact email — the reporter cannot be reached. Use Fix Locally to resolve this issue in Claude Code.<br><br><a href="${fixLocallyUrl}" style="display:inline-block;padding:14px 24px;background:#7c3aed;color:#fff;text-decoration:none;border-radius:8px;font-size:15px;font-weight:700;">Fix Locally</a>`
-            ), {
-              status: 200, headers: { 'Content-Type': 'text/html' },
-            });
+              `This issue has no contact email — the reporter cannot be reached. Use Fix Locally to resolve this issue in Claude Code.<br><br><a href="${escapeHtml(fixLocallyUrl)}" style="display:inline-block;padding:14px 24px;background:#7c3aed;color:#fff;text-decoration:none;border-radius:8px;font-size:15px;font-weight:700;">Fix Locally</a>`
+            ), 200);
           }
         }
       } catch {
@@ -1347,9 +1353,8 @@ async function handlePipelineComment(request: Request, env: Env): Promise<Respon
     }
 
     const actionUrl = `${url.origin}/api/pipeline/comment`;
-    return new Response(commentFormHtml(String(issueNum), token, actionUrl), {
-      status: 200, headers: { 'Content-Type': 'text/html' },
-    });
+    const nonce = generateCspNonce();
+    return htmlResponse(commentFormHtml(String(issueNum), token, actionUrl, nonce), 200, { scriptNonce: nonce });
   }
 
   // POST = post comment to GitHub
@@ -1360,15 +1365,11 @@ async function handlePipelineComment(request: Request, env: Env): Promise<Respon
     const comment = formData.get('comment') as string || '';
 
     if (!env.AUTH_TOKEN || token !== env.AUTH_TOKEN) {
-      return new Response(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), {
-        status: 403, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 403);
     }
 
     if (!issueNumber || !comment.trim()) {
-      return new Response(pipelinePageHtml('Error', 'Missing issue number or comment text.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Error', 'Missing issue number or comment text.', true), 400);
     }
 
     try {
@@ -1405,9 +1406,9 @@ async function handlePipelineComment(request: Request, env: Env): Promise<Respon
   </div>
   <div style="padding: 30px 0;">
     <h2 style="color: #1a3a4a;">We need a bit more info</h2>
-    <p style="line-height: 1.6;">Thank you for reporting bug #${issueNumber}. We\u2019re looking into it but need a little more detail to understand the issue.</p>
+    <p style="line-height: 1.6;">Thank you for reporting bug #${escapeHtml(issueNumber)}. We\u2019re looking into it but need a little more detail to understand the issue.</p>
     <div style="background: #f0f7fa; border-left: 4px solid #1a3a4a; padding: 16px 20px; margin: 24px 0; border-radius: 0 8px 8px 0;">
-      <p style="margin: 0; line-height: 1.6;">${comment.trim().replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>')}</p>
+      <p style="margin: 0; line-height: 1.6;">${escapeHtml(comment.trim()).replace(/\n/g, '<br>')}</p>
     </div>
     <p style="line-height: 1.6;">You can reply to this email with more details, or submit a new bug report from the app with a screenshot if possible.</p>
   </div>
@@ -1455,40 +1456,37 @@ async function handlePipelineComment(request: Request, env: Env): Promise<Respon
         console.error(`Pipeline comment failed: ${resp.status} ${errText}`);
         // If email was already sent successfully, tell the owner
         const emailNote = emailSent ? ' (Note: the email to the reporter WAS sent before this failure.)' : '';
-        return new Response(pipelinePageHtml('Comment Failed', `Could not post comment on issue #${issueNumber}: ${resp.status}.${emailNote}`, true), {
-          status: 502, headers: { 'Content-Type': 'text/html' },
-        });
+        return htmlResponse(pipelinePageHtml('Comment Failed', `Could not post comment on issue #${escapeHtml(issueNumber)}: ${resp.status}.${emailNote}`, true), 502);
       }
 
+      const rejectHref = `/api/pipeline/reject?issue=${encodeURIComponent(issueNumber)}&token=${encodeURIComponent(token)}`;
       const commentNextSteps = emailSent
         ? 'Email sent to reporter. Check your next digest for any response.'
         : !reporterEmail
-          ? `No contact email on this issue — reporter cannot be reached. <a href="/api/pipeline/reject?issue=${encodeURIComponent(issueNumber)}&token=${encodeURIComponent(token)}" style="display:inline-block;margin-top:12px;padding:10px 20px;background:#cb2431;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;">Close as Insufficient Info</a>`
+          ? `No contact email on this issue — reporter cannot be reached. <a href="${escapeHtml(rejectHref)}" style="display:inline-block;margin-top:12px;padding:10px 20px;background:#cb2431;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;">Close as Insufficient Info</a>`
           : 'Check your next digest for any updates.';
-      return new Response(pipelinePageHtml('Comment Posted', `Your feedback has been posted on issue #${issueNumber}.${emailStatus}`, false, commentNextSteps), {
-        status: 200, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Comment Posted', `Your feedback has been posted on issue #${escapeHtml(issueNumber)}.${escapeHtml(emailStatus)}`, false, commentNextSteps), 200);
     } catch (error) {
       console.error('Pipeline comment error:', error);
-      return new Response(pipelinePageHtml('Error', `An unexpected error occurred: ${error}`, true), {
-        status: 500, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Error', `An unexpected error occurred: ${escapeHtml(String(error))}`, true), 500);
     }
   }
 
-  return new Response(pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true), {
-    status: 405, headers: { 'Content-Type': 'text/html' },
-  });
+  return htmlResponse(pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true), 405);
 }
 
 // ============================================================================
 // Pipeline Rework Endpoint
 // ============================================================================
 
-function reworkFormHtml(issueNumber: string, token: string, actionUrl: string): string {
+function reworkFormHtml(issueNumber: string, token: string, actionUrl: string, nonce: string): string {
+  const safeIssue = escapeHtml(issueNumber);
+  const safeToken = escapeHtml(token);
+  const safeActionUrl = escapeHtml(actionUrl);
+  const safeNonce = escapeHtml(nonce);
   return `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Rework Issue #${issueNumber} - Sorting History</title>
+<title>Rework Issue #${safeIssue} - Sorting History</title>
 <style>
   body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;background:#1a1a2e;color:#e0e0e0}
   .card{background:#16213e;border-radius:16px;padding:40px;max-width:520px;width:100%;text-align:center;box-shadow:0 8px 32px rgba(0,0,0,.3)}
@@ -1509,11 +1507,11 @@ function reworkFormHtml(issueNumber: string, token: string, actionUrl: string): 
 <div class="card">
   <img class="icon" src="https://sortinghistory.com/images/app-icon.png" alt="Sorting History">
   <h1>Rework Analysis</h1>
-  <div class="issue">Issue #${issueNumber}</div>
+  <div class="issue">Issue #${safeIssue}</div>
   <div class="hint">Select the correct classification to route directly to the right pipeline, or choose "(none)" to re-triage with your notes.</div>
-  <form method="POST" action="${actionUrl}" id="reworkForm">
-    <input type="hidden" name="token" value="${token}">
-    <input type="hidden" name="issue" value="${issueNumber}">
+  <form method="POST" action="${safeActionUrl}" id="reworkForm">
+    <input type="hidden" name="token" value="${safeToken}">
+    <input type="hidden" name="issue" value="${safeIssue}">
     <label class="field-label" for="classification">Correct Classification</label>
     <select name="classification" id="classification">
       <option value="">(none — re-triage with notes)</option>
@@ -1532,9 +1530,9 @@ function reworkFormHtml(issueNumber: string, token: string, actionUrl: string): 
     <textarea name="guidance" id="guidance" placeholder="e.g. This is a gameplay bug — epic mode doesn't filter events to the selected category..."></textarea>
     <button type="submit">Reclassify &amp; Dispatch</button>
   </form>
-  <button class="cancel" onclick="window.close()">Cancel</button>
+  ${cancelButtonHtml(nonce)}
 </div>
-<script>
+<script nonce="${safeNonce}">
   // Make guidance required only when no classification is selected (re-triage path)
   const sel = document.getElementById('classification');
   const ta = document.getElementById('guidance');
@@ -1558,21 +1556,19 @@ async function handlePipelineRework(request: Request, env: Env): Promise<Respons
   if (request.method === 'GET') {
     const token = url.searchParams.get('token') || '';
     const issueNumber = url.searchParams.get('issue') || '';
-    if (!token || !issueNumber) {
-      return new Response(pipelinePageHtml('Invalid Link', 'Missing token or issue number.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+    if (!env.AUTH_TOKEN || token !== env.AUTH_TOKEN) {
+      return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 403);
+    }
+    if (!issueNumber) {
+      return htmlResponse(pipelinePageHtml('Invalid Link', 'Missing token or issue number.', true), 400);
     }
     const issueNum = parseInt(issueNumber, 10);
     if (isNaN(issueNum)) {
-      return new Response(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), 400);
     }
     const actionUrl = `${url.origin}/api/pipeline/rework`;
-    return new Response(reworkFormHtml(String(issueNum), token, actionUrl), {
-      status: 200, headers: { 'Content-Type': 'text/html' },
-    });
+    const nonce = generateCspNonce();
+    return htmlResponse(reworkFormHtml(String(issueNum), token, actionUrl, nonce), 200, { scriptNonce: nonce });
   }
 
   // POST = reclassify directly OR re-triage with correction notes
@@ -1585,29 +1581,21 @@ async function handlePipelineRework(request: Request, env: Env): Promise<Respons
 
     // Auth check
     if (!env.AUTH_TOKEN || token !== env.AUTH_TOKEN) {
-      return new Response(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), {
-        status: 403, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 403);
     }
 
     if (!issueNumber) {
-      return new Response(pipelinePageHtml('Error', 'Missing issue number.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Error', 'Missing issue number.', true), 400);
     }
 
     // Validate classification if provided (defends against form manipulation)
     if (newClassification && !PRIMARY_CLASSIFICATION_LABELS.has(newClassification)) {
-      return new Response(pipelinePageHtml('Invalid Classification', 'Invalid classification. Choose from the dropdown.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Invalid Classification', 'Invalid classification. Choose from the dropdown.', true), 400);
     }
 
     // Re-triage path requires guidance text
     if (!newClassification && !guidance) {
-      return new Response(pipelinePageHtml('Error', 'Missing guidance text. Provide correction notes when requesting re-triage.', true), {
-        status: 400, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Error', 'Missing guidance text. Provide correction notes when requesting re-triage.', true), 400);
     }
 
     const githubHeaders = {
@@ -1635,9 +1623,7 @@ async function handlePipelineRework(request: Request, env: Env): Promise<Respons
         if (!commentResp.ok) {
           const errText = await commentResp.text();
           console.error(`Rework comment failed: ${commentResp.status} ${errText}`);
-          return new Response(pipelinePageHtml('Comment Failed', `Could not post comment on issue #${issueNumber}: ${commentResp.status}`, true), {
-            status: 502, headers: { 'Content-Type': 'text/html' },
-          });
+          return htmlResponse(pipelinePageHtml('Comment Failed', `Could not post comment on issue #${escapeHtml(issueNumber)}: ${commentResp.status}`, true), 502);
         }
 
         // 2. Remove all old classification labels and routing/state labels
@@ -1679,9 +1665,7 @@ async function handlePipelineRework(request: Request, env: Env): Promise<Respons
             headers: githubHeaders,
             body: JSON.stringify({ labels: ['backlog'] }),
           }).catch(() => {});
-          return new Response(pipelinePageHtml('Feature Request Logged', `Issue #${issueNumber} reclassified as feature-request and added to the backlog. No fix pipeline was triggered.`, false, 'This issue will not appear in future digests.'), {
-            status: 200, headers: { 'Content-Type': 'text/html' },
-          });
+          return htmlResponse(pipelinePageHtml('Feature Request Logged', `Issue #${escapeHtml(issueNumber)} reclassified as feature-request and added to the backlog. No fix pipeline was triggered.`, false, 'This issue will not appear in future digests.'), 200);
         }
 
         if (HANDOFF_ONLY_LABELS.has(newClassification)) {
@@ -1690,9 +1674,7 @@ async function handlePipelineRework(request: Request, env: Env): Promise<Respons
             headers: githubHeaders,
             body: JSON.stringify({ labels: ['needs-dev-handoff'] }),
           }).catch(() => {});
-          return new Response(pipelinePageHtml('Handoff Only — No Automated Fix', `Issue #${issueNumber} reclassified as "${newClassification}" which is a handoff-only classification. No automated fix pipeline was dispatched.`, false, 'Download the Fix Locally handoff from the issue page and resolve manually.'), {
-            status: 200, headers: { 'Content-Type': 'text/html' },
-          });
+          return htmlResponse(pipelinePageHtml('Handoff Only — No Automated Fix', `Issue #${escapeHtml(issueNumber)} reclassified as "${escapeHtml(newClassification)}" which is a handoff-only classification. No automated fix pipeline was dispatched.`, false, 'Download the Fix Locally handoff from the issue page and resolve manually.'), 200);
         }
 
         // Dispatch agent-fix for all other classifications
@@ -1717,9 +1699,7 @@ async function handlePipelineRework(request: Request, env: Env): Promise<Respons
           if (!dispatchResp.ok && dispatchResp.status !== 204) {
             const dispatchBody = await dispatchResp.text();
             console.error(`Rework dispatch FAILED: issue #${issueNumber}, agent-fix, status ${dispatchResp.status}`);
-            return new Response(pipelinePageHtml('Dispatch Failed', `Issue #${issueNumber} was reclassified as \`${newClassification}\`, but the dispatch to agent-fix failed (HTTP ${dispatchResp.status}): ${dispatchBody.slice(0, 200)}`, true), {
-              status: 502, headers: { 'Content-Type': 'text/html' },
-            });
+            return htmlResponse(pipelinePageHtml('Dispatch Failed', `Issue #${escapeHtml(issueNumber)} was reclassified as \`${escapeHtml(newClassification)}\`, but the dispatch to agent-fix failed (HTTP ${dispatchResp.status}): ${escapeHtml(dispatchBody.slice(0, 200))}`, true), 502);
           }
         }
 
@@ -1728,9 +1708,7 @@ async function handlePipelineRework(request: Request, env: Env): Promise<Respons
         // Story 1.6: Record training verdict (fire-and-forget)
         dispatchTrainingVerdict(env, issueNumber, 'reworked').catch(() => {});
 
-        return new Response(pipelinePageHtml('Reclassified & Dispatched', `Issue #${issueNumber} reclassified as \`${newClassification}\` and dispatched to the agent-fix pipeline.`, false, 'The issue has been re-submitted. Check your next digest for the new result.'), {
-          status: 200, headers: { 'Content-Type': 'text/html' },
-        });
+        return htmlResponse(pipelinePageHtml('Reclassified & Dispatched', `Issue #${escapeHtml(issueNumber)} reclassified as \`${escapeHtml(newClassification)}\` and dispatched to the agent-fix pipeline.`, false, 'The issue has been re-submitted. Check your next digest for the new result.'), 200);
       }
 
       // ---------------------------------------------------------------
@@ -1749,9 +1727,7 @@ async function handlePipelineRework(request: Request, env: Env): Promise<Respons
       if (!commentResp.ok) {
         const errText = await commentResp.text();
         console.error(`Rework comment failed: ${commentResp.status} ${errText}`);
-        return new Response(pipelinePageHtml('Comment Failed', `Could not post guidance on issue #${issueNumber}: ${commentResp.status}`, true), {
-          status: 502, headers: { 'Content-Type': 'text/html' },
-        });
+        return htmlResponse(pipelinePageHtml('Comment Failed', `Could not post guidance on issue #${escapeHtml(issueNumber)}: ${commentResp.status}`, true), 502);
       }
 
       // 2. Strip old labels, add needs-triage
@@ -1815,21 +1791,15 @@ async function handlePipelineRework(request: Request, env: Env): Promise<Respons
       // Story 1.6: Record training verdict (fire-and-forget)
       dispatchTrainingVerdict(env, issueNumber, 'reworked').catch(() => {});
 
-      return new Response(pipelinePageHtml('Re-triage Triggered', `Your correction has been posted on issue #${issueNumber} and the pipeline will re-analyze it with your guidance.`, false, 'The issue has been re-submitted. Check your next digest for the new result.'), {
-        status: 200, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Re-triage Triggered', `Your correction has been posted on issue #${escapeHtml(issueNumber)} and the pipeline will re-analyze it with your guidance.`, false, 'The issue has been re-submitted. Check your next digest for the new result.'), 200);
 
     } catch (error) {
       console.error('Pipeline rework error:', error);
-      return new Response(pipelinePageHtml('Error', `An unexpected error occurred: ${error}`, true), {
-        status: 500, headers: { 'Content-Type': 'text/html' },
-      });
+      return htmlResponse(pipelinePageHtml('Error', `An unexpected error occurred: ${escapeHtml(String(error))}`, true), 500);
     }
   }
 
-  return new Response(pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true), {
-    status: 405, headers: { 'Content-Type': 'text/html' },
-  });
+  return htmlResponse(pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true), 405);
 }
 
 // ============================================================================
@@ -1922,10 +1892,13 @@ async function dispatchRepositoryEvent(
 // PIPE-011 AC-8/AC-9: Review Build - build + upload to TestFlight (Empty Cup)
 // ---------------------------------------------------------------------------
 
-function reviewBuildConfirmHtml(issueNumber: string, token: string, actionUrl: string): string {
+function reviewBuildConfirmHtml(issueNumber: string, token: string, actionUrl: string, nonce: string): string {
+  const safeIssue = escapeHtml(issueNumber);
+  const safeToken = escapeHtml(token);
+  const safeActionUrl = escapeHtml(actionUrl);
   return `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Review Build - Issue #${issueNumber} - Sorting History</title>
+<title>Review Build - Issue #${safeIssue} - Sorting History</title>
 <style>
   body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;background:#1a1a2e;color:#e0e0e0}
   .card{background:#16213e;border-radius:16px;padding:40px;max-width:480px;text-align:center;box-shadow:0 8px 32px rgba(0,0,0,.3)}
@@ -1941,14 +1914,14 @@ function reviewBuildConfirmHtml(issueNumber: string, token: string, actionUrl: s
 <div class="card">
   <img class="icon" src="https://sortinghistory.com/images/app-icon.png" alt="Sorting History">
   <h1>Build &amp; Send to TestFlight</h1>
-  <div class="issue">Issue #${issueNumber}</div>
+  <div class="issue">Issue #${safeIssue}</div>
   <p>This will build the app from the fix branch and upload it to TestFlight for the <strong style="color:#e0e0e0;">Empty Cup</strong> internal testing group only. The PR will NOT be merged.</p>
-  <form method="POST" action="${actionUrl}">
-    <input type="hidden" name="token" value="${token}">
-    <input type="hidden" name="issue" value="${issueNumber}">
+  <form method="POST" action="${safeActionUrl}">
+    <input type="hidden" name="token" value="${safeToken}">
+    <input type="hidden" name="issue" value="${safeIssue}">
     <button type="submit">Confirm: Build &amp; Send to TestFlight</button>
   </form>
-  <button class="cancel" onclick="window.close()">Cancel</button>
+  ${cancelButtonHtml(nonce)}
   <div class="note">Build takes ~15-20 minutes. You will receive an email when the TestFlight build is ready.</div>
 </div>
 </body></html>`;
@@ -1961,24 +1934,19 @@ async function handleReviewBuild(request: Request, env: Env): Promise<Response> 
   if (request.method === 'GET') {
     const token = url.searchParams.get('token') || '';
     const issueNumber = url.searchParams.get('issue') || '';
-    if (!token || !issueNumber) {
-      return new Response(
-        pipelinePageHtml('Invalid Link', 'Missing token or issue number.', true),
-        { status: 400, headers: { 'Content-Type': 'text/html' } },
-      );
+    if (!env.AUTH_TOKEN || token !== env.AUTH_TOKEN) {
+      return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 403);
+    }
+    if (!issueNumber) {
+      return htmlResponse(pipelinePageHtml('Invalid Link', 'Missing token or issue number.', true), 400);
     }
     const issueNum = parseInt(issueNumber, 10);
     if (isNaN(issueNum)) {
-      return new Response(
-        pipelinePageHtml('Invalid Link', 'Invalid issue number.', true),
-        { status: 400, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), 400);
     }
     const actionUrl = `${url.origin}/api/pipeline/review-build`;
-    return new Response(reviewBuildConfirmHtml(String(issueNum), token, actionUrl), {
-      status: 200,
-      headers: { 'Content-Type': 'text/html' },
-    });
+    const nonce = generateCspNonce();
+    return htmlResponse(reviewBuildConfirmHtml(String(issueNum), token, actionUrl, nonce), 200, { scriptNonce: nonce });
   }
 
   // POST = dispatch review-build event
@@ -1989,49 +1957,40 @@ async function handleReviewBuild(request: Request, env: Env): Promise<Response> 
 
     // Verify auth token
     if (!env.AUTH_TOKEN || token !== env.AUTH_TOKEN) {
-      return new Response(
-        pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true),
-        { status: 403, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 403);
     }
 
     if (!issueNumber) {
-      return new Response(
-        pipelinePageHtml('Error', 'Missing issue number.', true),
-        { status: 400, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Error', 'Missing issue number.', true), 400);
     }
 
     // Require PIPELINE_KV
     if (!env.PIPELINE_KV) {
-      return new Response(
+      return htmlResponse(
         pipelinePageHtml(
           'Configuration Error',
           'PIPELINE_KV namespace is not bound. Contact the system owner.',
           true,
         ),
-        { status: 500, headers: { 'Content-Type': 'text/html' } },
+        500,
       );
     }
 
     const issueNum = parseInt(issueNumber, 10);
     if (isNaN(issueNum)) {
-      return new Response(
-        pipelinePageHtml('Error', 'Invalid issue number.', true),
-        { status: 400, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Error', 'Invalid issue number.', true), 400);
     }
 
     // Idempotency check via KV
     const kvKey = `review-build:${issueNum}`;
     const existing = await env.PIPELINE_KV.get(kvKey);
     if (existing) {
-      return new Response(
+      return htmlResponse(
         pipelinePageHtml(
           'Already Processed',
           `A review build for issue #${issueNum} has already been triggered. Check your email for the TestFlight build notification.`,
         ),
-        { status: 409, headers: { 'Content-Type': 'text/html' } },
+        409,
       );
     }
 
@@ -2041,13 +2000,13 @@ async function handleReviewBuild(request: Request, env: Env): Promise<Response> 
 
       if (!pr) {
         console.error(`No open PR found for issue #${issueNum}`);
-        return new Response(
+        return htmlResponse(
           pipelinePageHtml(
             'No PR Found',
             `No open pull request was found for issue #${issueNum}. The fix PR may have already been merged, or the fix pipeline may not have completed yet.`,
             true,
           ),
-          { status: 404, headers: { 'Content-Type': 'text/html' } },
+          404,
         );
       }
 
@@ -2070,38 +2029,35 @@ async function handleReviewBuild(request: Request, env: Env): Promise<Response> 
         `Dispatched review-build for PR #${pr.number} (issue #${issueNum}, branch ${pr.head.ref})`,
       );
 
-      return new Response(
+      return htmlResponse(
         pipelinePageHtml(
           'Review Build Triggered',
-          `Building PR #${pr.number} for TestFlight (Empty Cup only). The build takes ~15-20 minutes. You will receive an email when the TestFlight build is ready. Come back to the original PR email to Approve, Rework, or Reject after testing.`,
+          `Building PR #${escapeHtml(String(pr.number))} for TestFlight (Empty Cup only). The build takes ~15-20 minutes. You will receive an email when the TestFlight build is ready. Come back to the original PR email to Approve, Rework, or Reject after testing.`,
           false,
           'Build is being created. You\'ll receive an email when the TestFlight build is ready.',
         ),
-        { status: 200, headers: { 'Content-Type': 'text/html' } },
+        200,
       );
     } catch (error) {
       console.error(`Review build error for issue #${issueNum}:`, error);
-      return new Response(
-        pipelinePageHtml('Build Request Failed', `An error occurred: ${error}`, true),
-        { status: 500, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Build Request Failed', `An error occurred: ${escapeHtml(String(error))}`, true), 500);
     }
   }
 
-  return new Response(
-    pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true),
-    { status: 405, headers: { 'Content-Type': 'text/html' } },
-  );
+  return htmlResponse(pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true), 405);
 }
 
 // ---------------------------------------------------------------------------
 // PIPE-011 AC-15: Approve Merge - merge PR to main after device testing
 // ---------------------------------------------------------------------------
 
-function approveMergeConfirmHtml(issueNumber: string, token: string, actionUrl: string): string {
+function approveMergeConfirmHtml(issueNumber: string, token: string, actionUrl: string, nonce: string): string {
+  const safeIssue = escapeHtml(issueNumber);
+  const safeToken = escapeHtml(token);
+  const safeActionUrl = escapeHtml(actionUrl);
   return `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Approve &amp; Merge - Issue #${issueNumber} - Sorting History</title>
+<title>Approve &amp; Merge - Issue #${safeIssue} - Sorting History</title>
 <style>
   body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;background:#1a1a2e;color:#e0e0e0}
   .card{background:#16213e;border-radius:16px;padding:40px;max-width:480px;text-align:center;box-shadow:0 8px 32px rgba(0,0,0,.3)}
@@ -2116,14 +2072,14 @@ function approveMergeConfirmHtml(issueNumber: string, token: string, actionUrl: 
 <div class="card">
   <img class="icon" src="https://sortinghistory.com/images/app-icon.png" alt="Sorting History">
   <h1>Merge Fix to Main</h1>
-  <div class="issue">Issue #${issueNumber}</div>
+  <div class="issue">Issue #${safeIssue}</div>
   <p>This will rebase the fix branch against main, squash-merge the PR, bump the version permanently, and close the issue. This action is permanent.</p>
-  <form method="POST" action="${actionUrl}">
-    <input type="hidden" name="token" value="${token}">
-    <input type="hidden" name="issue" value="${issueNumber}">
+  <form method="POST" action="${safeActionUrl}">
+    <input type="hidden" name="token" value="${safeToken}">
+    <input type="hidden" name="issue" value="${safeIssue}">
     <button type="submit">Confirm: Merge to Main</button>
   </form>
-  <button class="cancel" onclick="window.close()">Cancel</button>
+  ${cancelButtonHtml(nonce)}
 </div>
 </body></html>`;
 }
@@ -2135,24 +2091,19 @@ async function handleApproveMerge(request: Request, env: Env): Promise<Response>
   if (request.method === 'GET') {
     const token = url.searchParams.get('token') || '';
     const issueNumber = url.searchParams.get('issue') || '';
-    if (!token || !issueNumber) {
-      return new Response(
-        pipelinePageHtml('Invalid Link', 'Missing token or issue number.', true),
-        { status: 400, headers: { 'Content-Type': 'text/html' } },
-      );
+    if (!env.AUTH_TOKEN || token !== env.AUTH_TOKEN) {
+      return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 403);
+    }
+    if (!issueNumber) {
+      return htmlResponse(pipelinePageHtml('Invalid Link', 'Missing token or issue number.', true), 400);
     }
     const issueNum = parseInt(issueNumber, 10);
     if (isNaN(issueNum)) {
-      return new Response(
-        pipelinePageHtml('Invalid Link', 'Invalid issue number.', true),
-        { status: 400, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), 400);
     }
     const actionUrl = `${url.origin}/api/pipeline/approve-merge`;
-    return new Response(approveMergeConfirmHtml(String(issueNum), token, actionUrl), {
-      status: 200,
-      headers: { 'Content-Type': 'text/html' },
-    });
+    const nonce = generateCspNonce();
+    return htmlResponse(approveMergeConfirmHtml(String(issueNum), token, actionUrl, nonce), 200, { scriptNonce: nonce });
   }
 
   // POST = dispatch approve-merge event
@@ -2163,49 +2114,40 @@ async function handleApproveMerge(request: Request, env: Env): Promise<Response>
 
     // Verify auth token
     if (!env.AUTH_TOKEN || token !== env.AUTH_TOKEN) {
-      return new Response(
-        pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true),
-        { status: 403, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 403);
     }
 
     if (!issueNumber) {
-      return new Response(
-        pipelinePageHtml('Error', 'Missing issue number.', true),
-        { status: 400, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Error', 'Missing issue number.', true), 400);
     }
 
     // Require PIPELINE_KV
     if (!env.PIPELINE_KV) {
-      return new Response(
+      return htmlResponse(
         pipelinePageHtml(
           'Configuration Error',
           'PIPELINE_KV namespace is not bound. Contact the system owner.',
           true,
         ),
-        { status: 500, headers: { 'Content-Type': 'text/html' } },
+        500,
       );
     }
 
     const issueNum = parseInt(issueNumber, 10);
     if (isNaN(issueNum)) {
-      return new Response(
-        pipelinePageHtml('Error', 'Invalid issue number.', true),
-        { status: 400, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Error', 'Invalid issue number.', true), 400);
     }
 
     // Idempotency check via KV
     const kvKey = `approve-merge:${issueNum}`;
     const existing = await env.PIPELINE_KV.get(kvKey);
     if (existing) {
-      return new Response(
+      return htmlResponse(
         pipelinePageHtml(
           'Already Processed',
           `Approve-merge for issue #${issueNum} has already been triggered. Check your email for the result.`,
         ),
-        { status: 409, headers: { 'Content-Type': 'text/html' } },
+        409,
       );
     }
 
@@ -2215,13 +2157,13 @@ async function handleApproveMerge(request: Request, env: Env): Promise<Response>
 
       if (!pr) {
         console.error(`No open PR found for issue #${issueNum}`);
-        return new Response(
+        return htmlResponse(
           pipelinePageHtml(
             'No PR Found',
             `No open pull request was found for issue #${issueNum}. The fix PR may have already been merged, or the fix pipeline may not have completed yet.`,
             true,
           ),
-          { status: 404, headers: { 'Content-Type': 'text/html' } },
+          404,
         );
       }
 
@@ -2244,34 +2186,31 @@ async function handleApproveMerge(request: Request, env: Env): Promise<Response>
         `Dispatched approve-merge for PR #${pr.number} (issue #${issueNum}, branch ${pr.head.ref})`,
       );
 
-      return new Response(
+      return htmlResponse(
         pipelinePageHtml(
           'Merge Triggered',
-          `PR #${pr.number} is being rebased and merged into main. The version will be bumped and the issue closed. You will receive a confirmation email.`,
+          `PR #${escapeHtml(String(pr.number))} is being rebased and merged into main. The version will be bumped and the issue closed. You will receive a confirmation email.`,
           false,
           'The PR is being merged to main. You\'ll receive a confirmation email.',
         ),
-        { status: 200, headers: { 'Content-Type': 'text/html' } },
+        200,
       );
     } catch (error) {
       console.error(`Approve-merge error for issue #${issueNum}:`, error);
-      return new Response(
-        pipelinePageHtml('Merge Failed', `An error occurred: ${error}`, true),
-        { status: 500, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Merge Failed', `An error occurred: ${escapeHtml(String(error))}`, true), 500);
     }
   }
 
-  return new Response(
-    pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true),
-    { status: 405, headers: { 'Content-Type': 'text/html' } },
-  );
+  return htmlResponse(pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true), 405);
 }
 
-function mergeConfirmHtml(issueNumber: string, token: string, actionUrl: string): string {
+function mergeConfirmHtml(issueNumber: string, token: string, actionUrl: string, nonce: string): string {
+  const safeIssue = escapeHtml(issueNumber);
+  const safeToken = escapeHtml(token);
+  const safeActionUrl = escapeHtml(actionUrl);
   return `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Merge Fix for Issue #${issueNumber} - Sorting History</title>
+<title>Merge Fix for Issue #${safeIssue} - Sorting History</title>
 <style>
   body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;background:#1a1a2e;color:#e0e0e0}
   .card{background:#16213e;border-radius:16px;padding:40px;max-width:480px;text-align:center;box-shadow:0 8px 32px rgba(0,0,0,.3)}
@@ -2286,14 +2225,14 @@ function mergeConfirmHtml(issueNumber: string, token: string, actionUrl: string)
 <div class="card">
   <img class="icon" src="https://sortinghistory.com/images/app-icon.png" alt="Sorting History">
   <h1>Merge Fix</h1>
-  <div class="issue">Issue #${issueNumber}</div>
+  <div class="issue">Issue #${safeIssue}</div>
   <p>This will find the fix PR, rebase it against main, and squash-merge it. The source issue will be closed automatically.</p>
-  <form method="POST" action="${actionUrl}">
-    <input type="hidden" name="token" value="${token}">
-    <input type="hidden" name="issue" value="${issueNumber}">
+  <form method="POST" action="${safeActionUrl}">
+    <input type="hidden" name="token" value="${safeToken}">
+    <input type="hidden" name="issue" value="${safeIssue}">
     <button type="submit">Merge Fix</button>
   </form>
-  <button class="cancel" onclick="window.close()">Cancel</button>
+  ${cancelButtonHtml(nonce)}
 </div>
 </body></html>`;
 }
@@ -2305,24 +2244,19 @@ async function handleMerge(request: Request, env: Env): Promise<Response> {
   if (request.method === 'GET') {
     const token = url.searchParams.get('token') || '';
     const issueNumber = url.searchParams.get('issue') || '';
-    if (!token || !issueNumber) {
-      return new Response(
-        pipelinePageHtml('Invalid Link', 'Missing token or issue number.', true),
-        { status: 400, headers: { 'Content-Type': 'text/html' } },
-      );
+    if (!env.AUTH_TOKEN || token !== env.AUTH_TOKEN) {
+      return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 403);
+    }
+    if (!issueNumber) {
+      return htmlResponse(pipelinePageHtml('Invalid Link', 'Missing token or issue number.', true), 400);
     }
     const issueNum = parseInt(issueNumber, 10);
     if (isNaN(issueNum)) {
-      return new Response(
-        pipelinePageHtml('Invalid Link', 'Invalid issue number.', true),
-        { status: 400, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Invalid Link', 'Invalid issue number.', true), 400);
     }
     const actionUrl = `${url.origin}/api/pipeline/merge`;
-    return new Response(mergeConfirmHtml(String(issueNum), token, actionUrl), {
-      status: 200,
-      headers: { 'Content-Type': 'text/html' },
-    });
+    const nonce = generateCspNonce();
+    return htmlResponse(mergeConfirmHtml(String(issueNum), token, actionUrl, nonce), 200, { scriptNonce: nonce });
   }
 
   // POST = execute the merge
@@ -2333,49 +2267,40 @@ async function handleMerge(request: Request, env: Env): Promise<Response> {
 
     // Verify auth token
     if (!env.AUTH_TOKEN || token !== env.AUTH_TOKEN) {
-      return new Response(
-        pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true),
-        { status: 403, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 403);
     }
 
     if (!issueNumber) {
-      return new Response(
-        pipelinePageHtml('Error', 'Missing issue number.', true),
-        { status: 400, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Error', 'Missing issue number.', true), 400);
     }
 
     // Require PIPELINE_KV — hard error if not bound
     if (!env.PIPELINE_KV) {
-      return new Response(
+      return htmlResponse(
         pipelinePageHtml(
           'Configuration Error',
           'PIPELINE_KV namespace is not bound. Contact the system owner.',
           true,
         ),
-        { status: 500, headers: { 'Content-Type': 'text/html' } },
+        500,
       );
     }
 
     const issueNum = parseInt(issueNumber, 10);
     if (isNaN(issueNum)) {
-      return new Response(
-        pipelinePageHtml('Error', 'Invalid issue number.', true),
-        { status: 400, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Error', 'Invalid issue number.', true), 400);
     }
 
     // Idempotency check via KV
     const kvKey = `merge:${issueNum}`;
     const existing = await env.PIPELINE_KV.get(kvKey);
     if (existing) {
-      return new Response(
+      return htmlResponse(
         pipelinePageHtml(
           'Already Processed',
           `Merge for issue #${issueNum} has already been triggered. Check your email for the result.`,
         ),
-        { status: 409, headers: { 'Content-Type': 'text/html' } },
+        409,
       );
     }
 
@@ -2385,13 +2310,13 @@ async function handleMerge(request: Request, env: Env): Promise<Response> {
 
       if (!pr) {
         console.error(`No open PR found for issue #${issueNum}`);
-        return new Response(
+        return htmlResponse(
           pipelinePageHtml(
             'No PR Found',
             `No open pull request was found for issue #${issueNum}. The fix PR may have already been merged, or the fix pipeline may not have completed yet.`,
             true,
           ),
-          { status: 404, headers: { 'Content-Type': 'text/html' } },
+          404,
         );
       }
 
@@ -2415,28 +2340,22 @@ async function handleMerge(request: Request, env: Env): Promise<Response> {
         `Dispatched merge-fix for PR #${pr.number} (issue #${issueNum}, branch ${pr.head.ref})`,
       );
 
-      return new Response(
+      return htmlResponse(
         pipelinePageHtml(
           'Merge Triggered',
-          `PR #${pr.number} is being rebased and merged into main. You will receive an email when the merge completes.`,
+          `PR #${escapeHtml(String(pr.number))} is being rebased and merged into main. You will receive an email when the merge completes.`,
           false,
           'The PR is being merged. You\'ll receive a confirmation email when complete.',
         ),
-        { status: 200, headers: { 'Content-Type': 'text/html' } },
+        200,
       );
     } catch (error) {
       console.error(`Pipeline merge error for issue #${issueNum}:`, error);
-      return new Response(
-        pipelinePageHtml('Merge Failed', `An error occurred: ${error}`, true),
-        { status: 500, headers: { 'Content-Type': 'text/html' } },
-      );
+      return htmlResponse(pipelinePageHtml('Merge Failed', `An error occurred: ${escapeHtml(String(error))}`, true), 500);
     }
   }
 
-  return new Response(
-    pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true),
-    { status: 405, headers: { 'Content-Type': 'text/html' } },
-  );
+  return htmlResponse(pipelinePageHtml('Method Not Allowed', 'Use GET or POST.', true), 405);
 }
 
 // CORS headers for preflight requests
@@ -3305,23 +3224,14 @@ async function handleHandoffDownload(request: Request, env: Env, ctx: ExecutionC
   const issueNumber = url.searchParams.get('issue');
   const token = url.searchParams.get('token');
 
-  if (!token || token !== env.AUTH_TOKEN) {
-    return new Response(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), {
-      status: 401, headers: { 'Content-Type': 'text/html' },
-    });
+  if (!env.AUTH_TOKEN || !token || token !== env.AUTH_TOKEN) {
+    return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 401);
   }
 
   // Validate issue number to prevent XSS
   const issueNum = parseInt(issueNumber || '', 10);
   if (!issueNumber || isNaN(issueNum)) {
-    return new Response(pipelinePageHtml('Invalid Request', 'Missing or invalid issue number.', true), {
-      status: 400, headers: { 'Content-Type': 'text/html' },
-    });
-  }
-  if (!issueNumber) {
-    return new Response(pipelinePageHtml('Error', 'Missing issue parameter.', true), {
-      status: 400, headers: { 'Content-Type': 'text/html' },
-    });
+    return htmlResponse(pipelinePageHtml('Invalid Request', 'Missing or invalid issue number.', true), 400);
   }
 
   const githubHeaders = {
@@ -3331,13 +3241,11 @@ async function handleHandoffDownload(request: Request, env: Env, ctx: ExecutionC
   };
 
   // Fetch issue details to check state for auto-close
-  const issueResp = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/issues/${issueNumber}`, {
+  const issueResp = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/issues/${issueNum}`, {
     headers: githubHeaders,
   });
   if (!issueResp.ok) {
-    return new Response(pipelinePageHtml('Error', `Issue #${issueNumber} not found.`, true), {
-      status: 404, headers: { 'Content-Type': 'text/html' },
-    });
+    return htmlResponse(pipelinePageHtml('Error', `Issue #${issueNum} not found.`, true), 404);
   }
   const issue = await issueResp.json() as { title: string; body: string; state: string };
 
@@ -3348,7 +3256,7 @@ async function handleHandoffDownload(request: Request, env: Env, ctx: ExecutionC
       try {
         // ROBUST-B AC3: Add needs-dev-handoff label for tracking
         await fetch(
-          `https://api.github.com/repos/${env.GITHUB_REPO}/issues/${issueNumber}/labels`,
+          `https://api.github.com/repos/${env.GITHUB_REPO}/issues/${issueNum}/labels`,
           {
             method: 'POST',
             headers: githubHeaders,
@@ -3358,7 +3266,7 @@ async function handleHandoffDownload(request: Request, env: Env, ctx: ExecutionC
 
         // Post a comment explaining the auto-close
         await fetch(
-          `https://api.github.com/repos/${env.GITHUB_REPO}/issues/${issueNumber}/comments`,
+          `https://api.github.com/repos/${env.GITHUB_REPO}/issues/${issueNum}/comments`,
           {
             method: 'POST',
             headers: githubHeaders,
@@ -3370,7 +3278,7 @@ async function handleHandoffDownload(request: Request, env: Env, ctx: ExecutionC
 
         // Close the issue
         const closeResp = await fetch(
-          `https://api.github.com/repos/${env.GITHUB_REPO}/issues/${issueNumber}`,
+          `https://api.github.com/repos/${env.GITHUB_REPO}/issues/${issueNum}`,
           {
             method: 'PATCH',
             headers: githubHeaders,
@@ -3379,18 +3287,19 @@ async function handleHandoffDownload(request: Request, env: Env, ctx: ExecutionC
         );
 
         if (!closeResp.ok) {
-          console.error(`Failed to auto-close issue #${issueNumber}: ${closeResp.status}`);
+          console.error(`Failed to auto-close issue #${issueNum}: ${closeResp.status}`);
         } else {
-          console.log(`Auto-closed issue #${issueNumber} after handoff download`);
+          console.log(`Auto-closed issue #${issueNum} after handoff download`);
         }
       } catch (error) {
-        console.error(`Error auto-closing issue #${issueNumber}:`, error);
+        console.error(`Error auto-closing issue #${issueNum}:`, error);
       }
     })());
   }
 
   // Build the download link for the actual file
-  const downloadUrl = `${url.origin}/api/pipeline/handoff-file?issue=${encodeURIComponent(issueNumber)}&token=${encodeURIComponent(token)}`;
+  const downloadUrl = `${url.origin}/api/pipeline/handoff-file?issue=${encodeURIComponent(String(issueNum))}&token=${encodeURIComponent(token)}`;
+  const nonce = generateCspNonce();
 
   // Return an HTML confirmation page with a download button
   const color = '#8B6914';
@@ -3412,18 +3321,18 @@ async function handleHandoffDownload(request: Request, env: Env, ctx: ExecutionC
 <div class="card">
   <img class="icon" src="https://sortinghistory.com/images/app-icon.png" alt="Sorting History">
   <h1>Handoff Ready</h1>
-  <p>Issue #${issueNumber} has been closed. The handoff file is ready for download.</p>
-  <a class="download-btn" href="${downloadUrl}" download="bug-${issueNumber}-handoff.md">Download Handoff</a>
+  <p>Issue #${issueNum} has been closed. The handoff file is ready for download.</p>
+  <a id="download-btn" class="download-btn" href="${escapeHtml(downloadUrl)}" download="bug-${issueNum}-handoff.md">Download Handoff</a>
   <div class="copy-section" style="margin-top:16px;">
-    <button onclick="copyUrl()" style="background:#2563eb;color:#fff;border:none;padding:10px 20px;border-radius:8px;font-size:14px;cursor:pointer;">Copy Download Link</button>
+    <button id="copy-url-btn" type="button" style="background:#2563eb;color:#fff;border:none;padding:10px 20px;border-radius:8px;font-size:14px;cursor:pointer;">Copy Download Link</button>
     <span id="copy-status" style="display:none;color:#27ae60;margin-left:8px;font-size:14px;">Copied!</span>
   </div>
   <div class="next-steps"><strong>Next steps:</strong> Open the downloaded file in Claude Code to start fixing this issue. If the download button doesn't work on mobile, use "Copy Download Link" and paste it in a desktop browser.</div>
   <div class="badge">Sorting History Pipeline</div>
 </div>
-<script>
-function copyUrl() {
-  const url = "${downloadUrl}";
+<script nonce="${escapeHtml(nonce)}">
+document.getElementById('copy-url-btn').addEventListener('click', function() {
+  const url = document.getElementById('download-btn').href;
   navigator.clipboard.writeText(url).then(() => {
     document.getElementById('copy-status').style.display = 'inline';
     setTimeout(() => document.getElementById('copy-status').style.display = 'none', 2000);
@@ -3437,14 +3346,11 @@ function copyUrl() {
     document.body.removeChild(ta);
     document.getElementById('copy-status').style.display = 'inline';
   });
-}
+});
 </script>
 </body></html>`;
 
-  return new Response(html, {
-    status: 200,
-    headers: { 'Content-Type': 'text/html' },
-  });
+  return htmlResponse(html, 200, { scriptNonce: nonce });
 }
 
 // Serves the actual handoff markdown file as a download (Content-Disposition: attachment)
@@ -3453,17 +3359,13 @@ async function handleHandoffFileDownload(request: Request, env: Env, _ctx: Execu
   const issueNumber = url.searchParams.get('issue');
   const token = url.searchParams.get('token');
 
-  if (!token || token !== env.AUTH_TOKEN) {
-    return new Response(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), {
-      status: 401, headers: { 'Content-Type': 'text/html' },
-    });
+  if (!env.AUTH_TOKEN || !token || token !== env.AUTH_TOKEN) {
+    return htmlResponse(pipelinePageHtml('Unauthorized', 'Invalid or expired token.', true), 401);
   }
   // Validate issue number to prevent XSS
   const issueNum = parseInt(issueNumber || '', 10);
   if (!issueNumber || isNaN(issueNum)) {
-    return new Response(pipelinePageHtml('Error', 'Missing or invalid issue number.', true), {
-      status: 400, headers: { 'Content-Type': 'text/html' },
-    });
+    return htmlResponse(pipelinePageHtml('Error', 'Missing or invalid issue number.', true), 400);
   }
 
   const githubHeaders = {
@@ -3473,18 +3375,16 @@ async function handleHandoffFileDownload(request: Request, env: Env, _ctx: Execu
   };
 
   // Fetch issue details
-  const issueResp = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/issues/${issueNumber}`, {
+  const issueResp = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/issues/${issueNum}`, {
     headers: githubHeaders,
   });
   if (!issueResp.ok) {
-    return new Response(pipelinePageHtml('Error', `Issue #${issueNumber} not found.`, true), {
-      status: 404, headers: { 'Content-Type': 'text/html' },
-    });
+    return htmlResponse(pipelinePageHtml('Error', `Issue #${issueNum} not found.`, true), 404);
   }
   const issue = await issueResp.json() as { title: string; body: string; state: string };
 
   // Fetch all comments
-  const commentsResp = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/issues/${issueNumber}/comments?per_page=100`, {
+  const commentsResp = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/issues/${issueNum}/comments?per_page=100`, {
     headers: githubHeaders,
   });
   const comments = await commentsResp.json() as { body: string }[];
@@ -3535,7 +3435,7 @@ async function handleHandoffFileDownload(request: Request, env: Env, _ctx: Execu
   }
 
   // Build the handoff markdown
-  let md = `# Bug #${issueNumber} — Handoff for Claude Code\n\n`;
+  let md = `# Bug #${issueNum} — Handoff for Claude Code\n\n`;
   md += `## Original Bug Report\n\n${issue.body}\n\n`;
 
   if (reclassComment) {
@@ -3571,7 +3471,7 @@ async function handleHandoffFileDownload(request: Request, env: Env, _ctx: Execu
     md += `---\n\nNo pipeline analysis or handoff found for this issue.\n`;
   }
 
-  const filename = `bug-${issueNumber}-handoff.md`;
+  const filename = `bug-${issueNum}-handoff.md`;
 
   // Encode the markdown as a data URI for auto-download
   const base64Md = btoa(unescape(encodeURIComponent(md)));
@@ -3579,13 +3479,17 @@ async function handleHandoffFileDownload(request: Request, env: Env, _ctx: Execu
 
   // Build summary for confirmation page
   const prSummary = issuePRs.length > 0
-    ? issuePRs.map((pr, i) => `<li>Attempt ${i + 1}: <a href="${pr.html_url}" style="color:#8B6914">PR #${pr.number}</a> — ${pr.merged_at ? 'Merged' : 'Closed'}</li>`).join('')
+    ? issuePRs.map((pr, i) => {
+        const safeUrl = /^https?:\/\//i.test(pr.html_url) ? escapeHtml(pr.html_url) : '#';
+        return `<li>Attempt ${i + 1}: <a href="${safeUrl}" style="color:#8B6914">PR #${escapeHtml(String(pr.number))}</a> — ${pr.merged_at ? 'Merged' : 'Closed'}</li>`;
+      }).join('')
     : '';
 
   const color = '#8B6914';
+  const nonce = generateCspNonce();
   const confirmHtml = `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Issue #${issueNumber} Closed - Sorting History</title>
+<title>Issue #${issueNum} Closed - Sorting History</title>
 <style>
   body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;background:#1a1a2e;color:#e0e0e0}
   .card{background:#16213e;border-radius:16px;padding:40px;max-width:520px;text-align:center;box-shadow:0 8px 32px rgba(0,0,0,.3)}
@@ -3605,16 +3509,16 @@ async function handleHandoffFileDownload(request: Request, env: Env, _ctx: Execu
 <div class="card">
   <div class="icon">&#9989;</div>
   <h1>Handoff Complete</h1>
-  <p>Issue #${issueNumber} has been closed and the handoff file has been downloaded.</p>
+  <p>Issue #${issueNum} has been closed and the handoff file has been downloaded.</p>
 
-  <div class="status-item"><span class="check">&#10003;</span> Issue #${issueNumber} closed on GitHub</div>
-  <div class="status-item"><span class="check">&#10003;</span> Handoff file downloaded: <strong>${filename}</strong></div>
+  <div class="status-item"><span class="check">&#10003;</span> Issue #${issueNum} closed on GitHub</div>
+  <div class="status-item"><span class="check">&#10003;</span> Handoff file downloaded: <strong>${escapeHtml(filename)}</strong></div>
   ${prSummary ? `<h2>Previous Fix Attempts</h2><ul>${prSummary}</ul>` : ''}
 
   <p style="font-size:14px;color:#999;margin-top:16px;">Open the downloaded file in Claude Code to start fixing this issue.</p>
   <div class="badge">Sorting History Pipeline</div>
 </div>
-<script>
+<script nonce="${escapeHtml(nonce)}">
 // Auto-download the handoff file
 const a = document.createElement('a');
 a.href = "${dataUri}";
@@ -3625,10 +3529,7 @@ document.body.removeChild(a);
 </script>
 </body></html>`;
 
-  return new Response(confirmHtml, {
-    status: 200,
-    headers: { 'Content-Type': 'text/html; charset=utf-8' },
-  });
+  return htmlResponse(confirmHtml, 200, { scriptNonce: nonce });
 }
 
 // PIPE-008: Duplicate Detection Helpers
@@ -3917,9 +3818,9 @@ async function sendDigestFailureAlert(env: Env, errorMsg: string, triggeredAt: s
     subject: 'ALERT: Digest dispatch failed',
     html: `
           <h2 style="color:#cb2431;">Digest Dispatch Failed</h2>
-          <p><strong>Time:</strong> ${triggeredAt}</p>
+          <p><strong>Time:</strong> ${escapeHtml(triggeredAt)}</p>
           <p><strong>Error:</strong></p>
-          <pre style="background:#f6f8fa;padding:12px;border-radius:6px;overflow-x:auto;">${errorMsg}</pre>
+          <pre style="background:#f6f8fa;padding:12px;border-radius:6px;overflow-x:auto;">${escapeHtml(errorMsg)}</pre>
           <p style="margin-top:16px;">Check the <a href="https://sortinghistory.com/api/pipeline/health">health endpoint</a> for current status.</p>
           <hr style="margin-top:24px;border:none;border-top:1px solid #e1e4e8;">
           <p style="color:#6a737d;font-size:12px;">Sorting History Pipeline Monitor</p>
@@ -4139,7 +4040,7 @@ export default {
       <li style="margin-bottom: 8px;">${bulletReward}</li>
       <li style="margin-bottom: 8px;">${bulletOnlyHear}</li>
     </ul>
-    <p style="line-height: 1.6; margin-top: 20px;">${refLine}</p>
+    <p style="line-height: 1.6; margin-top: 20px;">${escapeHtml(refLine)}</p>
     <p style="line-height: 1.6; margin-top: 20px;">${thanksAgain}<br>${closing}</p>
   </div>
 </body></html>`;
@@ -4248,15 +4149,8 @@ export default {
       ? fullBehavior.substring(0, 500) + '...'
       : fullBehavior;
 
-    // Minimal HTML escape for body fields rendered as text.
-    const esc = (s: string): string => s
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-
     const screenshotBlock = screenshotUrl
-      ? `<p><strong>Screenshot:</strong> <a href="${esc(screenshotUrl)}">${esc(screenshotUrl)}</a></p>`
+      ? `<p><strong>Screenshot:</strong> <a href="${escapeHtml(screenshotUrl)}">${escapeHtml(screenshotUrl)}</a></p>`
       : '';
 
     const html = `<!DOCTYPE html>
@@ -4265,13 +4159,13 @@ export default {
   <h2 style="margin: 0 0 12px 0;">New bug reported: #${issueNumber}</h2>
   <p style="margin: 0 0 16px 0;"><a href="${issueUrl}">${issueUrl}</a></p>
   <table style="border-collapse: collapse; margin-bottom: 16px;">
-    <tr><td style="padding: 4px 12px 4px 0;"><strong>Device</strong></td><td style="padding: 4px 0;">${esc(device)}</td></tr>
-    <tr><td style="padding: 4px 12px 4px 0;"><strong>iOS</strong></td><td style="padding: 4px 0;">${esc(ios)}</td></tr>
-    <tr><td style="padding: 4px 12px 4px 0;"><strong>App version</strong></td><td style="padding: 4px 0;">${esc(appVersion)}</td></tr>
-    <tr><td style="padding: 4px 12px 4px 0;"><strong>Build</strong></td><td style="padding: 4px 0;">${esc(buildNumber)}</td></tr>
+    <tr><td style="padding: 4px 12px 4px 0;"><strong>Device</strong></td><td style="padding: 4px 0;">${escapeHtml(device)}</td></tr>
+    <tr><td style="padding: 4px 12px 4px 0;"><strong>iOS</strong></td><td style="padding: 4px 0;">${escapeHtml(ios)}</td></tr>
+    <tr><td style="padding: 4px 12px 4px 0;"><strong>App version</strong></td><td style="padding: 4px 0;">${escapeHtml(appVersion)}</td></tr>
+    <tr><td style="padding: 4px 12px 4px 0;"><strong>Build</strong></td><td style="padding: 4px 0;">${escapeHtml(buildNumber)}</td></tr>
   </table>
   <p style="margin: 0 0 6px 0;"><strong>Actual behavior:</strong></p>
-  <pre style="white-space: pre-wrap; background: #f5f5f5; padding: 12px; border-radius: 4px; margin: 0 0 16px 0; font-family: inherit;">${esc(behavior)}</pre>
+  <pre style="white-space: pre-wrap; background: #f5f5f5; padding: 12px; border-radius: 4px; margin: 0 0 16px 0; font-family: inherit;">${escapeHtml(behavior)}</pre>
   ${screenshotBlock}
   <hr style="border: none; border-top: 1px solid #ddd; margin: 24px 0 16px 0;">
   <p style="color: #666; font-size: 13px; margin: 0;">Approve/Reject buttons return when PIPE-FIX ships. During interim: read the issue, dispatch dev sub-agent, or fix locally.</p>
@@ -4314,7 +4208,7 @@ export default {
 
     // PIPE-013: Handle HEAD for all pipeline endpoints (mobile email client prefetch)
     if (request.method === 'HEAD' && url.pathname.startsWith('/api/pipeline/')) {
-      return new Response(null, { status: 200, headers: { 'Content-Type': 'text/html' } });
+      return htmlResponse(null, 200);
     }
 
     // Pipeline action endpoints (GET + POST, must be before POST-only guard)
