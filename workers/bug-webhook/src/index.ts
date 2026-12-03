@@ -13,6 +13,7 @@ import { truncateDescription, WORKER_LABEL_TO_SDK_CLASSIFICATION } from './utils
 import { escapeHtml } from './lib/html-escape';
 import { sendOwnerEmail } from './lib/send-owner-email';
 import { buildOwnerNotifyEmail } from './lib/owner-notify-email';
+import { handleCaseReportRequest } from './lib/case-report-email';
 import {
   initSchemaAndImport as bbeInitSchemaAndImport,
   dispatchReward as bbeDispatchReward,
@@ -40,6 +41,7 @@ interface Env {
   OWNER_EMAIL: string;       // Story 5.2: Owner email for digest failure alerts
   USE_AGENT_PIPELINE?: string; // PIPE-SDK-4: When truthy, dispatch agent-triage alongside old analyze. Default: "true"
   TRIAGE_DISPATCH?: string;    // PIPE-DISPATCH-PENDING-FALSE-STUCK-WHILE-FROZEN-001: "off" while triage is PIPE-FROZEN
+  CASE_REPORT_TOKEN?: string;  // PIPE-SEMI-AUTO-BUG-FIX-001 AC4.6: Bearer token for POST /api/case-report
 
   // BBE-002: Bug bounty reward email automation (ported from private repo)
   BBE_DB?: D1Database;                     // Cloudflare D1 binding for bug_bounty_codes
@@ -4211,6 +4213,11 @@ export default {
     // Route: POST /api/commands - GitHub webhook for /approve and /reject
     if (path === '/api/commands') {
       return handleCommandsWebhook(request, env, ctx);
+    }
+
+    // Route: POST /api/case-report - PIPE-SEMI-AUTO-BUG-FIX-001 AC4.6 branded cause+fix email
+    if (path === '/api/case-report') {
+      return handleCaseReportRequest(request, env, url);
     }
 
     // Default: bug report handler (inline, uses main's C2/C3/C4 improvements)
