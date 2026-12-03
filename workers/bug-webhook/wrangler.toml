@@ -8,6 +8,7 @@ routes = [
   { pattern = "sortinghistory.com/api/bug", zone_name = "sortinghistory.com" },
   { pattern = "sortinghistory.com/api/bug/*", zone_name = "sortinghistory.com" },
   { pattern = "sortinghistory.com/api/commands", zone_name = "sortinghistory.com" },
+  { pattern = "sortinghistory.com/api/case-report", zone_name = "sortinghistory.com" },
   { pattern = "sortinghistory.com/api/pipeline/*", zone_name = "sortinghistory.com" },
   { pattern = "sortinghistory.com/api/bbe/*", zone_name = "sortinghistory.com" },
   { pattern = "sortinghistory.com/api/reward-code/*", zone_name = "sortinghistory.com" },
@@ -84,3 +85,5 @@ crons = [
 #   Imported on first run only; safe to leave set.
 # - BBE_ADMIN_TOKEN: Bearer token for /api/bbe/* admin endpoints
 #   (manual-send, invalidate-batch, import-csv, run-alerts, run-digest, status).
+# PIPE-SEMI-AUTO-BUG-FIX-001 AC4.6 secret:
+# - CASE_REPORT_TOKEN: Bearer token for POST /api/case-report (branded cause+fix owner email).

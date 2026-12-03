@@ -1,4 +1,13 @@
 import { escapeHtml } from './html-escape';
+import {
+  GITHUB_ISSUES_BASE_URL,
+  escapeHtmlWithBreaks,
+  renderEmailButton,
+  renderEmailFooter,
+  renderEmailHeader,
+  renderEmailPanel,
+  renderEmailShell,
+} from './email-layout';
 
 export interface OwnerNotifyReport {
   description: string;
@@ -19,8 +28,6 @@ export interface OwnerNotifyEmail {
   text: string;
 }
 
-const APP_ICON_URL = 'https://sortinghistory.com/images/app-icon.png';
-const GITHUB_ISSUES_BASE_URL = 'https://github.com/RaufGlasgow/Sorting-History/issues';
 const DESCRIPTION_MAX_LENGTH = 500;
 const SUBJECT_MAX_CHARS = 50;
 const NOT_SENT = 'Not sent';
@@ -107,7 +114,7 @@ export function buildOwnerNotifyEmail(
   const behavior = fullBehavior.length > DESCRIPTION_MAX_LENGTH
     ? fullBehavior.substring(0, DESCRIPTION_MAX_LENGTH) + '...'
     : fullBehavior;
-  const behaviorHtml = escapeHtml(behavior).replace(/\r\n|\r|\n/g, '<br>');
+  const behaviorHtml = escapeHtmlWithBreaks(behavior);
 
   const di = report.deviceInfo;
   const device = formatDevice(di?.model, di?.osVersion);
@@ -130,35 +137,33 @@ export function buildOwnerNotifyEmail(
     renderRow('Screenshot', screenshotHtml, false),
   ].join('\n        ');
 
-  const html = `<!DOCTYPE html>
-<html><head><meta charset="utf-8"></head>
-<body style="margin:0;padding:0;background:#fffdf8;">
-  <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:600px;margin:0 auto;padding:14px;background:#fffdf8;">
-    <div style="background:#8B6914;padding:30px 22px 24px;text-align:center;border-radius:12px 12px 0 0;">
-      <img src="${APP_ICON_URL}" width="80" height="80" alt="Sorting History" style="width:80px;height:80px;border-radius:18px;margin:0 auto 12px;display:block;" />
-      <div style="display:inline-block;padding:4px 14px;background:#6b5010;border-radius:20px;margin-bottom:8px;">
-        <span style="color:#ffffff;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1px;">NEW BUG REPORT</span>
-      </div>
-      <h1 style="color:#ffffff;margin:0;font-size:21px;font-weight:700;line-height:1.25;">Report #${issueNumber}</h1>
-    </div>
-    <div style="padding:24px 22px;background:#ffffff;border-left:1px solid #e5e1d8;border-right:1px solid #e5e1d8;">
-      <div style="margin:0 0 16px 0;padding:14px 16px;background:#fafaf8;border:1px solid #e5e1d8;border-left:4px solid #8B6914;border-radius:4px;">
-        <p style="margin:0 0 4px 0;font-size:12px;color:#8B6914;font-weight:600;text-transform:uppercase;letter-spacing:0.5px;">WHAT THE PLAYER WROTE</p>
-        <p style="margin:0;font-size:16px;color:#222222;line-height:1.5;">${behaviorHtml}</p>
-      </div>
-      <table style="width:100%;border-collapse:collapse;margin:0 0 18px 0;">
+  const headerHtml = renderEmailHeader({
+    badge: 'NEW BUG REPORT',
+    title: `Report #${issueNumber}`,
+  });
+
+  const playerPanelHtml = renderEmailPanel({
+    label: 'WHAT THE PLAYER WROTE',
+    contentHtml: `<p style="margin:0;font-size:16px;color:#222222;line-height:1.5;">${behaviorHtml}</p>`,
+    labelMarginBottom: '4px',
+  });
+
+  const tableHtml = `<table style="width:100%;border-collapse:collapse;margin:0 0 18px 0;">
         ${rowsHtml}
-      </table>
-      <div style="text-align:center;">
-        <a href="${issueUrl}" style="display:inline-block;padding:14px 24px;background:#8B6914;color:#ffffff;text-decoration:none;border-radius:8px;font-size:15px;font-weight:700;margin:0 4px 8px;">Open report</a>
-      </div>
-    </div>
-    <div style="padding:16px 22px;background:#f5f0e8;border:1px solid #e5e1d8;border-top:none;border-radius:0 0 12px 12px;text-align:center;">
-      <p style="margin:0 0 4px 0;font-size:12px;color:#8B6914;font-weight:600;">Sorting History &mdash; Learn history by playing it</p>
-      <p style="margin:0;font-size:10px;color:#aaaaaa;">Bug report alert</p>
-    </div>
-  </div>
-</body></html>`;
+      </table>`;
+
+  const buttonHtml = renderEmailButton({
+    href: issueUrl,
+    label: 'Open report',
+  });
+
+  const footerHtml = renderEmailFooter('Bug report alert');
+
+  const html = renderEmailShell({
+    headerHtml,
+    bodyHtml: `${playerPanelHtml}\n      ${tableHtml}\n      ${buttonHtml}`,
+    footerHtml,
+  });
 
   const text = [
     `NEW BUG REPORT — Report #${issueNumber}`,

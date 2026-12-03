@@ -110,9 +110,14 @@ Submit a bug report.
 }
 ```
 
+### POST /api/case-report
+
+Send a branded cause-and-fix summary email to `OWNER_EMAIL` after the local Mac bug runner finishes a case. Requires `Authorization: Bearer <CASE_REPORT_TOKEN>` (missing server secret returns `503`, missing/wrong token returns `401`). Request body is capped at 64 KB (`413`). Idempotent per `(issue, outcome)` in `PIPELINE_KV` (`case-report:<issue>:<outcome>`, 90-day TTL; repeats return `200` without resending). Pass `?preview=1` to receive `text/html` without sending or writing KV.
+
 ## Environment Variables
 
 | Variable | Description | Required |
 |----------|-------------|----------|
 | `GITHUB_TOKEN` | Fine-grained PAT with `issues:write` | Yes (secret) |
 | `GITHUB_REPO` | Repository in `owner/repo` format | Yes (wrangler.toml) |
+| `CASE_REPORT_TOKEN` | Bearer token for `POST /api/case-report` | Optional (secret; 503 if unset) |
