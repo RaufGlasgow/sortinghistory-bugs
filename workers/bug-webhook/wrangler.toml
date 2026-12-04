@@ -8,10 +8,10 @@ routes = [
   { pattern = "sortinghistory.com/api/bug", zone_name = "sortinghistory.com" },
   { pattern = "sortinghistory.com/api/bug/*", zone_name = "sortinghistory.com" },
   { pattern = "sortinghistory.com/api/commands", zone_name = "sortinghistory.com" },
-  { pattern = "sortinghistory.com/api/case-report", zone_name = "sortinghistory.com" },
-  { pattern = "sortinghistory.com/api/case-choice", zone_name = "sortinghistory.com" },
-  { pattern = "sortinghistory.com/api/case-choices", zone_name = "sortinghistory.com" },
-  { pattern = "sortinghistory.com/api/case-choices/*", zone_name = "sortinghistory.com" },
+  # Patterns end in * so links WITH a query string (?issue=...&sig=..., ?preview=1) reach the worker:
+  # an exact pattern does not match a URL that has a query (checked live 2026-12-04: 404 from the site).
+  { pattern = "sortinghistory.com/api/case-report*", zone_name = "sortinghistory.com" },
+  { pattern = "sortinghistory.com/api/case-choice*", zone_name = "sortinghistory.com" },
   { pattern = "sortinghistory.com/api/case-ask-player", zone_name = "sortinghistory.com" },
   { pattern = "sortinghistory.com/api/pipeline/*", zone_name = "sortinghistory.com" },
   { pattern = "sortinghistory.com/api/bbe/*", zone_name = "sortinghistory.com" },
