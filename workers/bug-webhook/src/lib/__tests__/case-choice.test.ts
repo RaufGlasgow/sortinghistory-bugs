@@ -14,7 +14,7 @@ vi.mock('../../bbe', async (importOriginal) => {
 
 import worker from '../../index';
 import * as bbe from '../../bbe';
-import { allowedChoices, buildChoiceLinks, signChoice, CASE_CHOICE_KV_PREFIX } from '../case-choice';
+import { ackKey, allowedChoices, buildChoiceLinks, signChoice, CASE_CHOICE_KV_PREFIX } from '../case-choice';
 import { buildCaseReportEmail, type CaseReportPayload } from '../case-report-email';
 
 const TOKEN = 'test-case-report-secret-token-2026';
@@ -271,10 +271,17 @@ describe('/api/case-choices list + ack', () => {
       env,
     );
     expect(await ok.json()).toMatchObject({ acked: true });
-    expect(JSON.parse(store.get(`${CASE_CHOICE_KV_PREFIX}775`)!).picked).toBe(true);
+    // The ack is its own key: the choice record itself is never rewritten.
+    expect(store.has(ackKey(775, '2026-12-04T10:00:00.000Z'))).toBe(true);
+    expect(JSON.parse(store.get(`${CASE_CHOICE_KV_PREFIX}775`)!).choice).toBe('ship');
 
     const after = (await (await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env)).json()) as { choices: unknown[] };
     expect(after.choices).toEqual([]);
+
+    // A newer tap after the ack shows up again.
+    store.set(`${CASE_CHOICE_KV_PREFIX}775`, JSON.stringify({ issue: 775, outcome: 'fix_ready', choice: 'dont_ship', at: '2026-12-04T11:00:00.000Z', picked: false }));
+    const again = (await (await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env)).json()) as { choices: { choice: string }[] };
+    expect(again.choices.map((c) => c.choice)).toEqual(['dont_ship']);
   });
 });
 

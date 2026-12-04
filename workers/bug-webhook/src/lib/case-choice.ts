@@ -32,6 +32,12 @@ export const CASE_CHOICES = ['ship', 'dont_ship', 'change_anyway', 'leave_it', '
 export type CaseChoice = (typeof CASE_CHOICES)[number];
 
 export const CASE_CHOICE_KV_PREFIX = 'case-choice:';
+// Acks live under their own key per (issue, at), so an ack never rewrites the
+// choice record and cannot overwrite a newer tap (Codex P2, 2026-12-04).
+export const CASE_CHOICE_ACK_PREFIX = 'case-choice-ack:';
+export function ackKey(issue: number, at: string): string {
+  return `${CASE_CHOICE_ACK_PREFIX}${issue}:${at}`;
+}
 const ASK_PLAYER_KV_PREFIX = 'case-ask-player:';
 const MAX_SMALL_BODY_BYTES = 16 * 1024;
 
@@ -56,8 +62,7 @@ export interface CaseChoiceRecord {
   outcome: CaseReportOutcome;
   choice: CaseChoice;
   at: string;
-  picked: boolean;
-  picked_at?: string;
+  picked: boolean; // always false when stored; acks are separate keys
 }
 
 export interface CaseChoiceLink {
@@ -332,14 +337,14 @@ export async function handleCaseChoicesList(request: Request, env: CaseChoiceEnv
   if (denied) return denied;
   if (request.method !== 'GET') return jsonResponse({ error: 'Method not allowed' }, 405);
 
-  const choices: Omit<CaseChoiceRecord, 'picked' | 'picked_at'>[] = [];
+  const choices: Omit<CaseChoiceRecord, 'picked'>[] = [];
   try {
     let cursor: string | undefined;
     do {
       const page = await env.PIPELINE_KV.list({ prefix: CASE_CHOICE_KV_PREFIX, cursor });
       for (const key of page.keys) {
         const record = parseRecord(await env.PIPELINE_KV.get(key.name));
-        if (record && !record.picked) {
+        if (record && !record.picked && (await env.PIPELINE_KV.get(ackKey(record.issue, record.at))) === null) {
           choices.push({ issue: record.issue, outcome: record.outcome, choice: record.choice, at: record.at });
         }
       }
@@ -384,14 +389,15 @@ export async function handleCaseChoicesAck(request: Request, env: CaseChoiceEnv)
     // A newer tap replaced this one: keep it for the next pickup.
     return jsonResponse({ ok: true, acked: false, reason: 'newer-choice' });
   }
-  if (record.picked) return jsonResponse({ ok: true, acked: true, already: true });
-
-  record.picked = true;
-  record.picked_at = new Date().toISOString();
   try {
-    await env.PIPELINE_KV.put(key, JSON.stringify(record), { expirationTtl: CASE_REPORT_KV_TTL_SECONDS });
+    if ((await env.PIPELINE_KV.get(ackKey(record.issue, record.at))) !== null) {
+      return jsonResponse({ ok: true, acked: true, already: true });
+    }
+    await env.PIPELINE_KV.put(ackKey(record.issue, record.at), new Date().toISOString(), {
+      expirationTtl: CASE_REPORT_KV_TTL_SECONDS,
+    });
   } catch (err) {
-    console.error(`case-choices ack: put failed for ${key}:`, err);
+    console.error(`case-choices ack: ack write failed for #${record.issue}:`, err);
     return jsonResponse({ error: 'Choice store unavailable' }, 503);
   }
   return jsonResponse({ ok: true, acked: true });
