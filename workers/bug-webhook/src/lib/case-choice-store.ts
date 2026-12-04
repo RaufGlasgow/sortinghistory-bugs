@@ -7,7 +7,8 @@
 //
 // Tables (created on first use):
 //   case_report_latest  issue -> the newest report email (outcome, attempt, sent_at). Only moves forward.
-//   case_choices        issue -> the current choice (outcome, choice, attempt, at, acked_at).
+//   case_choices        issue -> the current choice (outcome, choice, attempt, at_ms, acked_at). at_ms is the
+//                       choice's id for the Mac's ack: strictly increases on every change (Codex r9).
 //   case_send_claims    key -> claimed_at, sent_at, latest_recorded; one email per key (an unsent claim
 //                       goes stale after 10 min). A sent row is the lasting record of the send, so a
 //                       retry repairs a missing newest-email marker without resending (Codex r8).
@@ -21,7 +22,7 @@ const SENT_FOREVER = Number.MAX_SAFE_INTEGER;
 
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS case_report_latest (issue INTEGER PRIMARY KEY, outcome TEXT NOT NULL, attempt INTEGER NOT NULL, sent_at TEXT NOT NULL)',
-  'CREATE TABLE IF NOT EXISTS case_choices (issue INTEGER PRIMARY KEY, outcome TEXT NOT NULL, choice TEXT NOT NULL, attempt INTEGER NOT NULL, at TEXT NOT NULL, acked_at TEXT)',
+  'CREATE TABLE IF NOT EXISTS case_choices (issue INTEGER PRIMARY KEY, outcome TEXT NOT NULL, choice TEXT NOT NULL, attempt INTEGER NOT NULL, at_ms INTEGER NOT NULL, acked_at TEXT)',
   'CREATE TABLE IF NOT EXISTS case_send_claims (key TEXT PRIMARY KEY, claimed_at INTEGER NOT NULL, sent_at TEXT, latest_recorded INTEGER NOT NULL DEFAULT 0)',
 ];
 
@@ -73,16 +74,16 @@ export async function saveChoice(
   const cutoff = cutoffIso(now);
   const res = await db
     .prepare(
-      `INSERT INTO case_choices (issue, outcome, choice, attempt, at, acked_at)
+      `INSERT INTO case_choices (issue, outcome, choice, attempt, at_ms, acked_at)
        SELECT ?1, ?2, ?3, ?4, ?5, NULL
        WHERE EXISTS (SELECT 1 FROM case_report_latest l
                      WHERE l.issue = ?1 AND l.outcome = ?2 AND l.attempt = ?4 AND l.sent_at > ?6)
        ON CONFLICT(issue) DO UPDATE SET outcome = excluded.outcome, choice = excluded.choice,
-         attempt = excluded.attempt, at = excluded.at, acked_at = NULL
+         attempt = excluded.attempt, at_ms = MAX(excluded.at_ms, case_choices.at_ms + 1), acked_at = NULL
        WHERE NOT (case_choices.outcome = excluded.outcome AND case_choices.choice = excluded.choice
                   AND case_choices.attempt = excluded.attempt)`,
     )
-    .bind(c.issue, c.outcome, c.choice, c.attempt, now.toISOString(), cutoff)
+    .bind(c.issue, c.outcome, c.choice, c.attempt, now.getTime(), cutoff)
     .run();
   if (changes(res) === 1) return 'saved';
   const row = await db
@@ -109,19 +110,19 @@ export async function listOpenChoices(db: D1DatabaseLike, now: Date = new Date()
   await ensureSchema(db);
   const res = await db
     .prepare(
-      `SELECT ch.issue, ch.outcome, ch.choice, ch.attempt, ch.at FROM case_choices ch
+      `SELECT ch.issue, ch.outcome, ch.choice, ch.attempt, ch.at_ms FROM case_choices ch
        JOIN case_report_latest l ON l.issue = ch.issue AND l.outcome = ch.outcome AND l.attempt = ch.attempt
        WHERE ch.acked_at IS NULL AND l.sent_at > ?1
-       ORDER BY ch.at`,
+       ORDER BY ch.at_ms`,
     )
     .bind(cutoffIso(now))
-    .all<OpenChoice>();
+    .all<Omit<OpenChoice, 'at'> & { at_ms: number }>();
   return (res.results ?? []).map((r) => ({
     issue: Number(r.issue),
     outcome: String(r.outcome),
     choice: String(r.choice),
     attempt: Number(r.attempt),
-    at: String(r.at),
+    at: new Date(Number(r.at_ms)).toISOString(),
   }));
 }
 
@@ -130,17 +131,19 @@ export type AckResult = 'acked' | 'already' | 'newer-choice' | 'not-found';
 /** Acks exactly the choice with this `at`; a newer tap (other `at`) stays open. */
 export async function ackChoice(db: D1DatabaseLike, issue: number, at: string, now: Date = new Date()): Promise<AckResult> {
   await ensureSchema(db);
+  const atMs = Date.parse(at);
+  if (!Number.isFinite(atMs)) return 'not-found';
   const res = await db
-    .prepare('UPDATE case_choices SET acked_at = ?3 WHERE issue = ?1 AND at = ?2 AND acked_at IS NULL')
-    .bind(issue, at, now.toISOString())
+    .prepare('UPDATE case_choices SET acked_at = ?3 WHERE issue = ?1 AND at_ms = ?2 AND acked_at IS NULL')
+    .bind(issue, atMs, now.toISOString())
     .run();
   if (changes(res) === 1) return 'acked';
   const row = await db
-    .prepare('SELECT at, acked_at FROM case_choices WHERE issue = ?1')
+    .prepare('SELECT at_ms, acked_at FROM case_choices WHERE issue = ?1')
     .bind(issue)
-    .first<{ at: string; acked_at: string | null }>();
+    .first<{ at_ms: number; acked_at: string | null }>();
   if (!row) return 'not-found';
-  if (row.at !== at) return 'newer-choice';
+  if (Number(row.at_ms) !== atMs) return 'newer-choice';
   return 'already';
 }
 

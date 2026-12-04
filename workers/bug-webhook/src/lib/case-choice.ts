@@ -12,7 +12,7 @@
 
 import { escapeHtml } from './html-escape';
 import type { D1DatabaseLike } from '../bbe';
-import { ackChoice, claimSend, finalizeSend, listOpenChoices, releaseSend, saveChoice } from './case-choice-store';
+import { ackChoice, claimSend, finalizeSend, getSend, listOpenChoices, releaseSend, saveChoice } from './case-choice-store';
 import {
   escapeHtmlWithBreaks,
   renderEmailFooter,
@@ -429,7 +429,12 @@ export async function handleCaseAskPlayer(
   if (!env.BBE_DB) return jsonResponse({ error: 'Claim store unavailable' }, 503);
   const db = env.BBE_DB;
   try {
-    if (!(await claimSend(db, kvKey))) return jsonResponse({ ok: true, sent: false, duplicate: true, in_progress: true });
+    if (!(await claimSend(db, kvKey))) {
+      // Codex r9 P2: only a finished send is a duplicate; an unfinished claim is "retry".
+      const sent = await getSend(db, kvKey);
+      if (sent?.sent_at) return jsonResponse({ ok: true, sent: false, duplicate: true });
+      return jsonResponse({ ok: false, sent: false, in_progress: true, error: 'Another send is in progress; retry' }, 503);
+    }
   } catch (err) {
     console.error(`case-ask-player: claim failed for #${issue}:`, err);
     return jsonResponse({ error: 'Claim store unavailable' }, 503);

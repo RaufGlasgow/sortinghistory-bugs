@@ -47,7 +47,7 @@ const RECENT = () => new Date().toISOString();
 function ensure(env: unknown) {
   const raw = (env as TestEnv).__sqlite;
   raw.exec('CREATE TABLE IF NOT EXISTS case_report_latest (issue INTEGER PRIMARY KEY, outcome TEXT NOT NULL, attempt INTEGER NOT NULL, sent_at TEXT NOT NULL)');
-  raw.exec('CREATE TABLE IF NOT EXISTS case_choices (issue INTEGER PRIMARY KEY, outcome TEXT NOT NULL, choice TEXT NOT NULL, attempt INTEGER NOT NULL, at TEXT NOT NULL, acked_at TEXT)');
+  raw.exec('CREATE TABLE IF NOT EXISTS case_choices (issue INTEGER PRIMARY KEY, outcome TEXT NOT NULL, choice TEXT NOT NULL, attempt INTEGER NOT NULL, at_ms INTEGER NOT NULL, acked_at TEXT)');
   return raw;
 }
 function setLatest(env: unknown, issue: number, outcome: string, attempt: number, sentAt: string = RECENT()) {
@@ -61,11 +61,11 @@ function getLatest(env: unknown, issue: number) {
 function setChoice(env: unknown, c: { issue: number; outcome: string; choice: string; attempt?: number; at: string; picked?: boolean }) {
   ensure(env)
     .prepare('INSERT OR REPLACE INTO case_choices VALUES (?, ?, ?, ?, ?, ?)')
-    .run(c.issue, c.outcome, c.choice, c.attempt ?? 1, c.at, c.picked ? RECENT() : null);
+    .run(c.issue, c.outcome, c.choice, c.attempt ?? 1, Date.parse(c.at), c.picked ? RECENT() : null);
 }
 function getChoice(env: unknown, issue: number) {
   return ensure(env).prepare('SELECT * FROM case_choices WHERE issue = ?').get(issue) as
-    | { issue: number; outcome: string; choice: string; attempt: number; at: string; acked_at: string | null }
+    | { issue: number; outcome: string; choice: string; attempt: number; at_ms: number; acked_at: string | null }
     | undefined;
 }
 function countChoices(env: unknown): number {
@@ -447,6 +447,29 @@ describe('/api/case-choice', () => {
     expect(await retry.json()).toMatchObject({ duplicate: true });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(getLatest(env, 775)).toMatchObject({ outcome: 'fix_ready', attempt: 5 });
+  });
+
+  it('a changed choice in the same millisecond gets a new id, so an ack of the old one leaves it open (Codex r9)', async () => {
+    const { env } = createEnv();
+    setLatest(env, 775, 'fix_ready', 1);
+    const at = '2026-12-04T10:00:00.000Z';
+    setChoice(env, { issue: 775, outcome: 'fix_ready', choice: 'ship', at });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(at));
+    try {
+      await call(new Request(`${ORIGIN}/api/case-choice`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: await choiceQuery(775, 'fix_ready', 'dont_ship'),
+      }), env);
+    } finally {
+      vi.useRealTimers();
+    }
+    const auth = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
+    const ack = await call(new Request(`${ORIGIN}/api/case-choices/ack`, { method: 'POST', headers: auth, body: JSON.stringify({ issue: 775, at }) }), env);
+    expect(await ack.json()).toMatchObject({ acked: false, reason: 'newer-choice' });
+    const list = (await (await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env)).json()) as { choices: { choice: string }[] };
+    expect(list.choices.map((c) => c.choice)).toEqual(['dont_ship']);
   });
 
   it('a choice not allowed for the outcome = 400', async () => {
