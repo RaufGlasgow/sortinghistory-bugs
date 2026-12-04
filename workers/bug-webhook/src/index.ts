@@ -15,6 +15,12 @@ import { sendOwnerEmail } from './lib/send-owner-email';
 import { buildOwnerNotifyEmail } from './lib/owner-notify-email';
 import { handleCaseReportRequest } from './lib/case-report-email';
 import {
+  handleCaseAskPlayer,
+  handleCaseChoicePage,
+  handleCaseChoicesAck,
+  handleCaseChoicesList,
+} from './lib/case-choice';
+import {
   initSchemaAndImport as bbeInitSchemaAndImport,
   dispatchReward as bbeDispatchReward,
   fetchReporterEmailFromIssue as bbeFetchReporterEmail,
@@ -42,6 +48,7 @@ interface Env {
   USE_AGENT_PIPELINE?: string; // PIPE-SDK-4: When truthy, dispatch agent-triage alongside old analyze. Default: "true"
   TRIAGE_DISPATCH?: string;    // PIPE-DISPATCH-PENDING-FALSE-STUCK-WHILE-FROZEN-001: "off" while triage is PIPE-FROZEN
   CASE_REPORT_TOKEN?: string;  // PIPE-SEMI-AUTO-BUG-FIX-001 AC4.6: Bearer token for POST /api/case-report
+  CASE_CHOICE_SECRET?: string; // PIPE-SEMI-AUTO-BUG-FIX-001 AC5.1: HMAC secret for email choice buttons
 
   // BBE-002: Bug bounty reward email automation (ported from private repo)
   BBE_DB?: D1Database;                     // Cloudflare D1 binding for bug_bounty_codes
@@ -53,6 +60,7 @@ interface Env {
   BBE_REDEEM_BASE?: string;                // Apple redeem URL prefix
   BBE_LOW_INVENTORY_THRESHOLD?: string;    // Default "100"
   BBE_EXPIRATION_WARN_DAYS?: string;       // Default "30"
+  BBE_SKIP_EMAILS?: string;                // AC5.4: comma list (owner + family) that never get a reward code
 }
 
 // BBE-002: Adapter from Worker Env to BBE module's minimal D1 interface.
@@ -73,6 +81,7 @@ function bbeEnv(env: Env): BBEEnv | null {
     BBE_REDEEM_BASE: env.BBE_REDEEM_BASE,
     BBE_LOW_INVENTORY_THRESHOLD: env.BBE_LOW_INVENTORY_THRESHOLD,
     BBE_EXPIRATION_WARN_DAYS: env.BBE_EXPIRATION_WARN_DAYS,
+    BBE_SKIP_EMAILS: env.BBE_SKIP_EMAILS,
   };
 }
 
@@ -3853,6 +3862,9 @@ export default {
           await bbeInitSchemaAndImport(env2);
           await bbeRunWeeklyDigest(env2);
           console.log('BBE weekly digest dispatched');
+          // PIPE-SEMI-AUTO-BUG-FIX-001 AC5.4: the inventory/expiry alert used to
+          // ride the daily 0 10 * * * cron, removed 2026-06-06, so it never ran.
+          await bbeRunInventoryAlertCheck(env2);
         } catch (err) {
           console.error('BBE weekly digest failed:', err);
         }
@@ -4189,6 +4201,20 @@ export default {
     }
     if (url.pathname.startsWith('/api/bbe/')) {
       return handleBBEAdmin(request, env, url.pathname);
+    }
+
+    // PIPE-SEMI-AUTO-BUG-FIX-001 AC5: owner choice buttons + Mac pickup.
+    if (url.pathname === '/api/case-choice') return handleCaseChoicePage(request, env, url);
+    if (url.pathname === '/api/case-choices') return handleCaseChoicesList(request, env);
+    if (url.pathname === '/api/case-choices/ack') return handleCaseChoicesAck(request, env);
+    if (url.pathname === '/api/case-ask-player') {
+      return handleCaseAskPlayer(request, env, {
+        fetchReporterEmail: async (issue) => {
+          const env2 = bbeEnv(env);
+          if (!env2) return null;
+          return (await bbeFetchReporterEmail(env2, issue)).email;
+        },
+      });
     }
 
     // Handle CORS preflight

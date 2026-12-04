@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createSqliteD1 } from './sqlite-d1';
 import worker from '../../index';
 import {
   buildCaseReportEmail,
@@ -45,6 +46,7 @@ function createTestEnv(overrides: Record<string, unknown> = {}) {
       CASE_REPORT_TOKEN: VALID_TOKEN,
       SCREENSHOTS_BUCKET: {} as R2Bucket,
       PIPELINE_KV: kv,
+      BBE_DB: createSqliteD1().db,
       ...overrides,
     },
   };
@@ -296,7 +298,7 @@ describe('POST /api/case-report', () => {
       expect(sentBody.html).toContain('Open the report');
       expect(sentBody.text).toContain('Bug #775');
 
-      expect(env.PIPELINE_KV.put).toHaveBeenCalledTimes(1);
+      expect(env.PIPELINE_KV.put).toHaveBeenCalledTimes(1); // idempotency key (newest-email marker lives in D1)
       expect(env.PIPELINE_KV.put).toHaveBeenCalledWith(
         'case-report:775:fix_ready',
         expect.any(String),
@@ -325,7 +327,7 @@ describe('POST /api/case-report', () => {
       expect(secondJson.sent).toBe(false);
       expect(secondJson.duplicate).toBe(true);
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(env.PIPELINE_KV.put).toHaveBeenCalledTimes(1);
+      expect(env.PIPELINE_KV.put).toHaveBeenCalledTimes(1); // no new writes on a duplicate
     });
 
     it('sends again when the same issue has a different outcome', async () => {
