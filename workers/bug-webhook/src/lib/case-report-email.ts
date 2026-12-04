@@ -10,9 +10,11 @@ import {
   renderEmailShell,
 } from './email-layout';
 import { sendOwnerEmail, type SendOwnerEmailEnv } from './send-owner-email';
+import { buildChoiceLinks, type CaseChoiceLink } from './case-choice';
 
 export const CASE_REPORT_OUTCOMES = [
   'fix_ready',
+  'change_ready',
   'needs_person',
   'not_a_bug',
   'feature_wish',
@@ -70,6 +72,7 @@ export type CaseReportValidationResult =
 
 export interface CaseReportEnv extends SendOwnerEmailEnv {
   CASE_REPORT_TOKEN?: string;
+  CASE_CHOICE_SECRET?: string; // AC5.1: signs the choice buttons; unset = no buttons
   PIPELINE_KV: KVNamespace;
 }
 
@@ -265,10 +268,16 @@ export function validateCaseReport(data: unknown): CaseReportValidationResult {
   };
 }
 
+function isReadyOutcome(outcome: CaseReportOutcome): boolean {
+  return outcome === 'fix_ready' || outcome === 'change_ready';
+}
+
 export function formatOutcomeWord(outcome: CaseReportOutcome, duplicateOf?: number | null): string {
   switch (outcome) {
     case 'fix_ready':
       return 'Fix ready to test';
+    case 'change_ready':
+      return 'Change ready to test';
     case 'needs_person':
       return 'Needs a person';
     case 'not_a_bug':
@@ -288,6 +297,8 @@ function outcomePlainSentence(outcome: CaseReportOutcome, duplicateOf?: number |
   switch (outcome) {
     case 'fix_ready':
       return 'A fix is built, tested, and ready for you to check.';
+    case 'change_ready':
+      return 'The change you asked for is built, tested, and ready for you to check.';
     case 'needs_person':
       return 'This report needs a person to look into it before anything changes.';
     case 'not_a_bug':
@@ -316,6 +327,7 @@ interface OutcomeTheme {
 function getOutcomeTheme(outcome: CaseReportOutcome): OutcomeTheme {
   switch (outcome) {
     case 'fix_ready':
+    case 'change_ready':
       return {
         headerBg: '#166534',
         badgeBg: '#14532d',
@@ -406,7 +418,10 @@ export function formatTestsPlain(tests: CaseReportPayload['tests']): string | nu
   return cleanedStatus || null;
 }
 
-export function buildCaseReportEmail(payload: CaseReportPayload): CaseReportEmail {
+export function buildCaseReportEmail(
+  payload: CaseReportPayload,
+  choiceLinks: CaseChoiceLink[] = [],
+): CaseReportEmail {
   const outcomeWord = formatOutcomeWord(payload.outcome, payload.duplicate_of);
   const theme = getOutcomeTheme(payload.outcome);
 
@@ -433,7 +448,7 @@ export function buildCaseReportEmail(payload: CaseReportPayload): CaseReportEmai
   const testsPlain = formatTestsPlain(payload.tests);
   const rounds = typeof payload.rounds === 'number' && payload.rounds > 0 ? payload.rounds : null;
   const branchUrl =
-    payload.outcome === 'fix_ready' && payload.branch
+    isReadyOutcome(payload.outcome) && payload.branch
       ? `${GITHUB_TREE_PREFIX}${payload.branch}`
       : null;
 
@@ -496,7 +511,7 @@ export function buildCaseReportEmail(payload: CaseReportPayload): CaseReportEmai
     `<p style="margin:0;font-size:14px;color:#222222;font-weight:600;line-height:1.5;">${escapeHtml(outcomePlainSentence(payload.outcome, payload.duplicate_of))}</p>`,
   ];
 
-  if (fixPlain && (payload.outcome === 'fix_ready' || payload.outcome === 'needs_person')) {
+  if (fixPlain && (isReadyOutcome(payload.outcome) || payload.outcome === 'needs_person')) {
     didPartsHtml.push(
       `<p style="margin:8px 0 0 0;font-size:14px;color:#333333;line-height:1.5;">${escapeHtmlWithBreaks(fixPlain)}</p>`,
     );
@@ -550,7 +565,17 @@ export function buildCaseReportEmail(payload: CaseReportPayload): CaseReportEmai
     accentColor: '#475569',
   });
 
-  // 7. Big "Open the report" button
+  // 7. AC5.1 choice buttons (when signed links exist), then "Open the report"
+  const choiceHtml = choiceLinks.length > 0
+    ? `<p style="margin:0 0 8px 0;font-size:14px;color:#222222;font-weight:600;text-align:center;">Your choice</p>`
+      + choiceLinks
+        .map((link) => renderEmailButton({
+          href: link.href,
+          label: link.label,
+          background: link.primary ? '#166534' : '#64748b',
+        }))
+        .join('\n      ')
+    : '';
   const buttonHtml = renderEmailButton({
     href: payload.issue_url,
     label: 'Open the report',
@@ -568,6 +593,7 @@ export function buildCaseReportEmail(payload: CaseReportPayload): CaseReportEmai
       foundPanelHtml,
       didPanelHtml,
       replyPanelHtml,
+      ...(choiceHtml ? [choiceHtml] : []),
       buttonHtml,
     ].join('\n      '),
     footerHtml,
@@ -591,7 +617,7 @@ export function buildCaseReportEmail(payload: CaseReportPayload): CaseReportEmai
   if (causeFiles.length > 0) textLines.push(`Places checked: ${causeFiles.join(', ')}`);
 
   textLines.push('', 'WHAT WE DID', outcomePlainSentence(payload.outcome, payload.duplicate_of));
-  if (fixPlain && (payload.outcome === 'fix_ready' || payload.outcome === 'needs_person')) {
+  if (fixPlain && (isReadyOutcome(payload.outcome) || payload.outcome === 'needs_person')) {
     textLines.push(fixPlain);
   }
   if (testsPlain) textLines.push(`Tests: ${testsPlain}`);
@@ -605,6 +631,12 @@ export function buildCaseReportEmail(payload: CaseReportPayload): CaseReportEmai
   }
 
   textLines.push('', 'SUGGESTED REPLY', replyDraft || 'No reply drafted.');
+  if (choiceLinks.length > 0) {
+    textLines.push('', 'YOUR CHOICE');
+    for (const link of choiceLinks) {
+      textLines.push(`${link.label}: ${link.href}`);
+    }
+  }
   textLines.push('', `Open the report: ${payload.issue_url}`);
 
   return {
@@ -680,20 +712,20 @@ export async function readBodyWithLimit(
   return { tooLarge: false, text };
 }
 
-export async function handleCaseReportRequest(
+/**
+ * Shared bearer check for the Mac-facing endpoints (case-report, case-choices,
+ * case-ask-player). Returns a 503/401 response, or null when authorized.
+ */
+export async function authorizeCaseReportBearer(
   request: Request,
-  env: CaseReportEnv,
-  url: URL,
-): Promise<Response> {
-  // 1. Secret must be configured (fail closed with 503)
+  env: { CASE_REPORT_TOKEN?: string },
+): Promise<Response | null> {
   if (!env.CASE_REPORT_TOKEN || !env.CASE_REPORT_TOKEN.trim()) {
     return new Response(JSON.stringify({ error: 'Case report endpoint not configured' }), {
       status: 503,
       headers: JSON_HEADERS,
     });
   }
-
-  // 2. Bearer token authentication with constant-time compare
   const authHeader = request.headers.get('Authorization') || '';
   const bearerMatch = /^Bearer[ \t]+(.+)$/i.exec(authHeader.trim());
   if (!bearerMatch || !(await timingSafeEqualStrings(bearerMatch[1], env.CASE_REPORT_TOKEN))) {
@@ -702,6 +734,17 @@ export async function handleCaseReportRequest(
       headers: JSON_HEADERS,
     });
   }
+  return null;
+}
+
+export async function handleCaseReportRequest(
+  request: Request,
+  env: CaseReportEnv,
+  url: URL,
+): Promise<Response> {
+  // 1-2. Token configured (else 503) and bearer matches (else 401)
+  const denied = await authorizeCaseReportBearer(request, env);
+  if (denied) return denied;
 
   // 3. Enforce 64 KB body size limit before JSON parsing
   const bodyRead = await readBodyWithLimit(request, CASE_REPORT_MAX_BODY_BYTES);
@@ -735,7 +778,8 @@ export async function handleCaseReportRequest(
   }
 
   const payload = validation.data;
-  const email = buildCaseReportEmail(payload);
+  const choiceLinks = await buildChoiceLinks(env, url.origin, payload.issue, payload.outcome);
+  const email = buildCaseReportEmail(payload, choiceLinks);
 
   // 5. Preview mode: return rendered HTML without sending or touching KV
   if (url.searchParams.get('preview') === '1') {

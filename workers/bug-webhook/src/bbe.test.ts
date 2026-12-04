@@ -388,6 +388,23 @@ describe('dispatchReward trigger gate (Option C)', () => {
     expect(db.rows.filter(r => r.status === 'used')).toHaveLength(1);
   });
 
+  it('AC5.4: never sends a code to an address on BBE_SKIP_EMAILS', async () => {
+    const db = new MiniBbeDb();
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const result = await dispatchReward({ ...envFor(db), BBE_SKIP_EMAILS: 'Family@Example.com' }, {
+      issueNumber: 106,
+      labels: ['reward-approved'],
+      recipientEmail: 'family@example.com',
+    });
+
+    expect(result).toEqual({ status: 'skipped', reason: 'family' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(db.rows[0].status).toBe('available');
+    expect(db.audits.map(a => a.event)).toContain('skipped_family');
+  });
+
   it('respects the no-reward opt-out even when reward-approved is present', async () => {
     const db = new MiniBbeDb();
     const fetchSpy = vi.fn();

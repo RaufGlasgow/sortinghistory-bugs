@@ -72,6 +72,7 @@ export interface BBEEnv {
   BBE_REDEEM_BASE?: string;                   // Defaults to the Historian offer URL
   BBE_LOW_INVENTORY_THRESHOLD?: string;       // Defaults to "100"
   BBE_EXPIRATION_WARN_DAYS?: string;          // Defaults to "30"
+  BBE_SKIP_EMAILS?: string;                   // AC5.4: comma list of owner/family addresses never rewarded
 }
 
 export type EmailLocale = 'en' | 'de' | 'pt' | 'nl' | 'es';
@@ -544,6 +545,16 @@ export interface RewardDispatchInputs {
  * used. On email delivery failure, releases the code back to 'available'
  * and alerts Ra'uf.
  */
+export function isSkippedRewardEmail(env: Pick<BBEEnv, 'BBE_SKIP_EMAILS'>, email: string): boolean {
+  const target = email.trim().toLowerCase();
+  if (!target) return false;
+  return (env.BBE_SKIP_EMAILS || '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean)
+    .includes(target);
+}
+
 export async function dispatchReward(
   env: BBEEnv,
   inputs: RewardDispatchInputs
@@ -579,6 +590,15 @@ export async function dispatchReward(
   }
 
   const bugReportId = String(inputs.issueNumber);
+
+  // PIPE-SEMI-AUTO-BUG-FIX-001 AC5.4: owner/family addresses never get a code.
+  if (isSkippedRewardEmail(env, email)) {
+    await writeAudit(env, {
+      event: 'skipped_family',
+      bug_report_id: bugReportId,
+    });
+    return { status: 'skipped', reason: 'family' };
+  }
 
   // AC12 duplicate protection lives inside claimCode().
   const alreadySent = await env.BBE_DB

@@ -1,0 +1,315 @@
+// PIPE-SEMI-AUTO-BUG-FIX-001 AC5.5: choice buttons, pickup, ask-player, reward skip list, Monday alert cron.
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+vi.mock('../../bbe', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../bbe')>();
+  return {
+    ...actual,
+    initSchemaAndImport: vi.fn(async () => 0),
+    runWeeklyDigest: vi.fn(async () => ({ skipped: true, body: '' })),
+    runInventoryAlertCheck: vi.fn(async () => {}),
+    fetchReporterEmailFromIssue: vi.fn(async () => ({ email: 'player@example.com', gameLanguage: null, locale: null })),
+  };
+});
+
+import worker from '../../index';
+import * as bbe from '../../bbe';
+import { allowedChoices, buildChoiceLinks, signChoice, CASE_CHOICE_KV_PREFIX } from '../case-choice';
+import { buildCaseReportEmail, type CaseReportPayload } from '../case-report-email';
+
+const TOKEN = 'test-case-report-secret-token-2026';
+const SECRET = 'test-choice-secret';
+const ORIGIN = 'https://bug-webhook.example.workers.dev';
+
+function createMockKV(initial: Record<string, string> = {}) {
+  const store = new Map<string, string>(Object.entries(initial));
+  const kv = {
+    get: vi.fn(async (key: string) => store.get(key) ?? null),
+    put: vi.fn(async (key: string, value: string) => {
+      store.set(key, value);
+    }),
+    delete: vi.fn(async (key: string) => {
+      store.delete(key);
+    }),
+    list: vi.fn(async (opts?: { prefix?: string }) => ({
+      keys: [...store.keys()].filter((k) => !opts?.prefix || k.startsWith(opts.prefix)).map((name) => ({ name })),
+      list_complete: true,
+      cacheStatus: null,
+    })),
+  } as unknown as KVNamespace;
+  return { store, kv };
+}
+
+function createEnv(overrides: Record<string, unknown> = {}) {
+  const { kv, store } = createMockKV();
+  return {
+    store,
+    env: {
+      GITHUB_TOKEN: 'ghp_test',
+      GITHUB_REPO: 'RaufGlasgow/Sorting-History',
+      RESEND_API_KEY: 're_test_key',
+      OWNER_EMAIL: 'owner@example.com',
+      CASE_REPORT_TOKEN: TOKEN,
+      CASE_CHOICE_SECRET: SECRET,
+      PIPELINE_KV: kv,
+      BBE_DB: {},
+      ...overrides,
+    },
+  };
+}
+
+function ctx(): ExecutionContext {
+  return { waitUntil: vi.fn(), passThroughOnException: vi.fn() } as unknown as ExecutionContext;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const call = (req: Request, env: any) => worker.fetch(req, env, ctx());
+
+async function choiceQuery(issue: number, outcome: string, choice: string, sig?: string): Promise<string> {
+  const s = sig ?? (await signChoice(SECRET, issue, outcome as never, choice as never));
+  return new URLSearchParams({ issue: String(issue), outcome, choice, sig: s }).toString();
+}
+
+function payload(overrides: Partial<CaseReportPayload> = {}): CaseReportPayload {
+  return {
+    issue: 775,
+    title: 'Voting box stays',
+    reporter_words: 'The vote box <b>stayed</b>.',
+    device_line: 'iPhone',
+    outcome: 'fix_ready',
+    text_line: 'Banner stays after voting',
+    branch: 'bugfix/775',
+    issue_url: 'https://github.com/RaufGlasgow/Sorting-History/issues/775',
+    ...overrides,
+  };
+}
+
+let fetchMock: ReturnType<typeof vi.fn>;
+beforeEach(() => {
+  fetchMock = vi.fn(async () => new Response('{"id":"email_1"}', { status: 200 }));
+  (globalThis as unknown as { fetch: unknown }).fetch = fetchMock;
+});
+afterEach(() => {
+  vi.clearAllMocks();
+});
+
+describe('choice buttons in the case-report email', () => {
+  it('offers the right choices per outcome', () => {
+    expect(allowedChoices('fix_ready')).toEqual(['ship', 'dont_ship']);
+    expect(allowedChoices('change_ready')).toEqual(['ship', 'dont_ship']);
+    expect(allowedChoices('needs_info')).toEqual(['ask_player', 'leave_it']);
+    for (const o of ['needs_person', 'not_a_bug', 'feature_wish', 'duplicate', 'failed'] as const) {
+      expect(allowedChoices(o)).toEqual(['change_anyway', 'leave_it']);
+    }
+  });
+
+  it('renders signed buttons with labels, and none without a secret', async () => {
+    const links = await buildChoiceLinks({ CASE_CHOICE_SECRET: SECRET }, ORIGIN, 775, 'fix_ready');
+    const email = buildCaseReportEmail(payload(), links);
+    expect(email.html).toContain('Ship this fix');
+    expect(email.html).toContain('Don&#39;t ship');
+    expect(email.html).toContain(`${ORIGIN}/api/case-choice?issue=775&amp;outcome=fix_ready&amp;choice=ship&amp;sig=`);
+    expect(email.html).not.toContain('<b>stayed</b>');
+    expect(email.text).toContain('YOUR CHOICE');
+
+    const notBug = buildCaseReportEmail(
+      payload({ outcome: 'not_a_bug' }),
+      await buildChoiceLinks({ CASE_CHOICE_SECRET: SECRET }, ORIGIN, 775, 'not_a_bug'),
+    );
+    expect(notBug.html).toContain('Fix or change it anyway');
+    expect(notBug.html).toContain('Leave it');
+
+    const change = buildCaseReportEmail(
+      payload({ outcome: 'change_ready' }),
+      await buildChoiceLinks({ CASE_CHOICE_SECRET: SECRET }, ORIGIN, 775, 'change_ready'),
+    );
+    expect(change.subject).toContain('Change ready to test');
+    expect(change.html).toContain('Ship this change');
+
+    expect(await buildChoiceLinks({}, ORIGIN, 775, 'fix_ready')).toEqual([]);
+  });
+
+  it('case-report preview includes the buttons and sends nothing', async () => {
+    const { env } = createEnv();
+    const req = new Request('https://w.example/api/case-report?preview=1', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload()),
+    });
+    const resp = await call(req, env);
+    expect(resp.status).toBe(200);
+    const html = await resp.text();
+    expect(html).toContain('https://w.example/api/case-choice?issue=775');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('/api/case-choice', () => {
+  it('GET shows a confirm page and stores nothing', async () => {
+    const { env, store } = createEnv();
+    const resp = await call(new Request(`${ORIGIN}/api/case-choice?${await choiceQuery(775, 'fix_ready', 'ship')}`), env);
+    expect(resp.status).toBe(200);
+    const html = await resp.text();
+    expect(html).toContain('Ship the fix for bug #775?');
+    expect(html).toContain('method="POST"');
+    expect(store.size).toBe(0);
+  });
+
+  it('POST with a good sig stores the choice', async () => {
+    const { env, store } = createEnv();
+    const resp = await call(
+      new Request(`${ORIGIN}/api/case-choice`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: await choiceQuery(775, 'fix_ready', 'ship'),
+      }),
+      env,
+    );
+    expect(resp.status).toBe(200);
+    const rec = JSON.parse(store.get(`${CASE_CHOICE_KV_PREFIX}775`) || '{}');
+    expect(rec).toMatchObject({ issue: 775, outcome: 'fix_ready', choice: 'ship', picked: false });
+  });
+
+  it('wrong or missing sig = 403 and nothing stored', async () => {
+    const { env, store } = createEnv();
+    const bad = await signChoice('other-secret', 775, 'fix_ready', 'ship');
+    for (const query of [
+      await choiceQuery(775, 'fix_ready', 'ship', bad),
+      'issue=775&outcome=fix_ready&choice=ship',
+    ]) {
+      const resp = await call(
+        new Request(`${ORIGIN}/api/case-choice`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: query,
+        }),
+        env,
+      );
+      expect(resp.status).toBe(403);
+    }
+    // A sig for one choice does not work for another.
+    const shipSig = await signChoice(SECRET, 775, 'fix_ready', 'ship');
+    const swapped = await call(
+      new Request(`${ORIGIN}/api/case-choice`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: await choiceQuery(775, 'fix_ready', 'dont_ship', shipSig),
+      }),
+      env,
+    );
+    expect(swapped.status).toBe(403);
+    expect(store.size).toBe(0);
+  });
+
+  it('a choice not allowed for the outcome = 400', async () => {
+    const { env, store } = createEnv();
+    const resp = await call(new Request(`${ORIGIN}/api/case-choice?${await choiceQuery(773, 'not_a_bug', 'ship')}`), env);
+    expect(resp.status).toBe(400);
+    expect(store.size).toBe(0);
+  });
+
+  it('no secret configured = 503', async () => {
+    const { env } = createEnv({ CASE_CHOICE_SECRET: undefined });
+    const resp = await call(new Request(`${ORIGIN}/api/case-choice?${await choiceQuery(775, 'fix_ready', 'ship')}`), env);
+    expect(resp.status).toBe(503);
+  });
+
+  it('escapes params on the confirm page', async () => {
+    const { env } = createEnv();
+    const resp = await call(new Request(`${ORIGIN}/api/case-choice?issue=775&outcome=%3Cscript%3E&choice=ship&sig=x`), env);
+    expect(resp.status).toBe(400);
+    expect(await resp.text()).not.toContain('<script>');
+  });
+});
+
+describe('/api/case-choices list + ack', () => {
+  const auth = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
+
+  it('needs the token', async () => {
+    const { env } = createEnv();
+    expect((await call(new Request(`${ORIGIN}/api/case-choices`), env)).status).toBe(401);
+    expect(
+      (await call(new Request(`${ORIGIN}/api/case-choices/ack`, { method: 'POST', body: '{}' }), env)).status,
+    ).toBe(401);
+  });
+
+  it('lists unpicked choices; ack marks the exact one picked; an old at leaves the newer choice', async () => {
+    const { env, store } = createEnv();
+    store.set(`${CASE_CHOICE_KV_PREFIX}775`, JSON.stringify({ issue: 775, outcome: 'fix_ready', choice: 'ship', at: '2026-12-04T10:00:00.000Z', picked: false }));
+    store.set(`${CASE_CHOICE_KV_PREFIX}773`, JSON.stringify({ issue: 773, outcome: 'not_a_bug', choice: 'leave_it', at: '2026-12-04T09:00:00.000Z', picked: true }));
+
+    const list = await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env);
+    expect(list.status).toBe(200);
+    const body = (await list.json()) as { choices: { issue: number }[] };
+    expect(body.choices.map((c) => c.issue)).toEqual([775]);
+
+    const old = await call(
+      new Request(`${ORIGIN}/api/case-choices/ack`, { method: 'POST', headers: auth, body: JSON.stringify({ issue: 775, at: '2026-12-04T08:00:00.000Z' }) }),
+      env,
+    );
+    expect(await old.json()).toMatchObject({ acked: false, reason: 'newer-choice' });
+    expect(JSON.parse(store.get(`${CASE_CHOICE_KV_PREFIX}775`)!).picked).toBe(false);
+
+    const ok = await call(
+      new Request(`${ORIGIN}/api/case-choices/ack`, { method: 'POST', headers: auth, body: JSON.stringify({ issue: 775, at: '2026-12-04T10:00:00.000Z' }) }),
+      env,
+    );
+    expect(await ok.json()).toMatchObject({ acked: true });
+    expect(JSON.parse(store.get(`${CASE_CHOICE_KV_PREFIX}775`)!).picked).toBe(true);
+
+    const after = (await (await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env)).json()) as { choices: unknown[] };
+    expect(after.choices).toEqual([]);
+  });
+});
+
+describe('/api/case-ask-player', () => {
+  const auth = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
+  const req = (body: object, headers: Record<string, string> = auth) =>
+    new Request(`${ORIGIN}/api/case-ask-player`, { method: 'POST', headers, body: JSON.stringify(body) });
+
+  it('401 without the token', async () => {
+    const { env } = createEnv();
+    expect((await call(req({ issue: 1, question: 'q' }, {}), env)).status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('sends once to the reporter, repeat sends nothing', async () => {
+    const { env } = createEnv();
+    const first = await call(req({ issue: 790, question: 'Which <b>screen</b> were you on?' }), env);
+    expect(await first.json()).toMatchObject({ sent: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const sent = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string);
+    expect(sent.to).toEqual(['player@example.com']);
+    expect(sent.html).not.toContain('<b>screen</b>');
+
+    const second = await call(req({ issue: 790, question: 'Which <b>screen</b> were you on?' }), env);
+    expect(await second.json()).toMatchObject({ sent: false, duplicate: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('404 when no reporter email is found', async () => {
+    vi.mocked(bbe.fetchReporterEmailFromIssue).mockResolvedValueOnce({ email: null, gameLanguage: null, locale: null });
+    const { env } = createEnv();
+    const resp = await call(req({ issue: 791, question: 'q?' }), env);
+    expect(resp.status).toBe(404);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('reward skip list + Monday alert', () => {
+  it('isSkippedRewardEmail matches trimmed, case-insensitive entries only', () => {
+    const env = { BBE_SKIP_EMAILS: ' Owner@Example.com , kid@example.com,' };
+    expect(bbe.isSkippedRewardEmail(env, 'owner@example.com')).toBe(true);
+    expect(bbe.isSkippedRewardEmail(env, ' KID@example.com ')).toBe(true);
+    expect(bbe.isSkippedRewardEmail(env, 'player@example.com')).toBe(false);
+    expect(bbe.isSkippedRewardEmail({}, 'owner@example.com')).toBe(false);
+  });
+
+  it('the Monday cron runs the inventory/expiry alert check', async () => {
+    const { env } = createEnv();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await worker.scheduled({ cron: '0 9 * * 1', scheduledTime: Date.now() } as any, env as any, ctx());
+    expect(bbe.runWeeklyDigest).toHaveBeenCalledTimes(1);
+    expect(bbe.runInventoryAlertCheck).toHaveBeenCalledTimes(1);
+  });
+});
