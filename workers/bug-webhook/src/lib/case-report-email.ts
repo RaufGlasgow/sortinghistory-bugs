@@ -10,7 +10,9 @@ import {
   renderEmailShell,
 } from './email-layout';
 import { sendOwnerEmail, type SendOwnerEmailEnv } from './send-owner-email';
-import { buildChoiceLinks, recordLatestReport, type CaseChoiceLink } from './case-choice';
+import { buildChoiceLinks, type CaseChoiceLink } from './case-choice';
+import { claimSend, finalizeSend, recordLatestReport, releaseSend } from './case-choice-store';
+import type { D1DatabaseLike } from '../bbe';
 
 export const CASE_REPORT_OUTCOMES = [
   'fix_ready',
@@ -75,6 +77,7 @@ export interface CaseReportEnv extends SendOwnerEmailEnv {
   CASE_REPORT_TOKEN?: string;
   CASE_CHOICE_SECRET?: string; // AC5.1: signs the choice buttons; unset = no buttons
   PIPELINE_KV: KVNamespace;
+  BBE_DB?: D1DatabaseLike; // newest-email marker + send claim (case-choice-store.ts)
 }
 
 export const CASE_REPORT_MAX_BODY_BYTES = 64 * 1024; // 64 KB
@@ -825,7 +828,8 @@ export async function handleCaseReportRequest(
     }
     if (record && record.latest_recorded === false) {
       try {
-        await recordLatestReport(env, payload.issue, payload.outcome, attempt, record.sent_at ?? '');
+        if (!env.BBE_DB) throw new Error('BBE_DB not bound');
+        await recordLatestReport(env.BBE_DB, payload.issue, payload.outcome, attempt, record.sent_at ?? '');
         await env.PIPELINE_KV.put(kvKey, JSON.stringify({ ...record, latest_recorded: true }), {
           expirationTtl: CASE_REPORT_KV_TTL_SECONDS,
         });
@@ -852,7 +856,30 @@ export async function handleCaseReportRequest(
     );
   }
 
-  // 7. Send via Resend (shared helper)
+  // 7. One send per key even when two requests overlap (atomic D1 claim; KV has no compare-and-set).
+  if (!env.BBE_DB) {
+    return new Response(JSON.stringify({ ok: false, sent: false, error: 'Choice store unavailable' }), {
+      status: 503,
+      headers: JSON_HEADERS,
+    });
+  }
+  const db = env.BBE_DB;
+  try {
+    if (!(await claimSend(db, kvKey))) {
+      return new Response(
+        JSON.stringify({ ok: false, sent: false, duplicate: true, error: 'Another send is in progress; retry' }),
+        { status: 503, headers: JSON_HEADERS },
+      );
+    }
+  } catch (err) {
+    console.error(`case-report: claim failed for ${kvKey}:`, err);
+    return new Response(JSON.stringify({ ok: false, sent: false, error: 'Choice store unavailable' }), {
+      status: 503,
+      headers: JSON_HEADERS,
+    });
+  }
+
+  // Send via Resend (shared helper)
   const sendResult = await sendOwnerEmail(env, {
     to: env.OWNER_EMAIL,
     subject: email.subject,
@@ -861,6 +888,11 @@ export async function handleCaseReportRequest(
   });
 
   if (!sendResult.ok) {
+    try {
+      await releaseSend(db, kvKey);
+    } catch (err) {
+      console.error(`case-report: claim release failed for ${kvKey} (retakeable after 10 min):`, err);
+    }
     const status =
       sendResult.error === 'no-api-key' || sendResult.error === 'no-recipient' ? 503 : 502;
     return new Response(
@@ -879,10 +911,15 @@ export async function handleCaseReportRequest(
   // 8. Record idempotency key ONLY after a successful send (90-day TTL).
   // The latest-report marker makes this email's buttons valid; if it fails, the record says so,
   // the caller gets 503 and its retry repairs the marker on the duplicate path above.
+  try {
+    await finalizeSend(db, kvKey);
+  } catch (err) {
+    console.error(`case-report: claim finalize failed for ${kvKey}:`, err);
+  }
   let latestRecorded = true;
   const sentAt = new Date().toISOString();
   try {
-    await recordLatestReport(env, payload.issue, payload.outcome, attempt, sentAt);
+    await recordLatestReport(db, payload.issue, payload.outcome, attempt, sentAt);
   } catch (err) {
     latestRecorded = false;
     console.error(`case-report: latest-report write failed for #${payload.issue}:`, err);

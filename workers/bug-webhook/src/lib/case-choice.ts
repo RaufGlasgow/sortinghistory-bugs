@@ -1,6 +1,6 @@
 // PIPE-SEMI-AUTO-BUG-FIX-001 AC5.1-AC5.3 (+ ask-player for AC5.7):
-// Ra'uf's choice buttons in the case-report email, stored in PIPELINE_KV and
-// picked up by the Mac.
+// Ra'uf's choice buttons in the case-report email, stored in D1 (case-choice-store.ts,
+// the one place for choice state) and picked up by the Mac.
 //
 // Safety rules:
 //   - GET never changes anything (mail apps and link scanners open links on
@@ -12,6 +12,7 @@
 
 import { escapeHtml } from './html-escape';
 import type { D1DatabaseLike } from '../bbe';
+import { ackChoice, claimSend, finalizeSend, listOpenChoices, releaseSend, saveChoice } from './case-choice-store';
 import {
   escapeHtmlWithBreaks,
   renderEmailFooter,
@@ -32,13 +33,6 @@ import { sendOwnerEmail, type SendOwnerEmailEnv } from './send-owner-email';
 export const CASE_CHOICES = ['ship', 'dont_ship', 'change_anyway', 'leave_it', 'ask_player'] as const;
 export type CaseChoice = (typeof CASE_CHOICES)[number];
 
-export const CASE_CHOICE_KV_PREFIX = 'case-choice:';
-// Acks live under their own key per (issue, at), so an ack never rewrites the
-// choice record and cannot overwrite a newer tap (Codex P2, 2026-12-04).
-export const CASE_CHOICE_ACK_PREFIX = 'case-choice-ack:';
-export function ackKey(issue: number, at: string): string {
-  return `${CASE_CHOICE_ACK_PREFIX}${issue}:${at}`;
-}
 const ASK_PLAYER_KV_PREFIX = 'case-ask-player:';
 const MAX_SMALL_BODY_BYTES = 16 * 1024;
 
@@ -56,78 +50,7 @@ export interface CaseChoiceEnv extends SendOwnerEmailEnv {
   CASE_REPORT_TOKEN?: string;
   CASE_CHOICE_SECRET?: string;
   PIPELINE_KV: KVNamespace;
-  BBE_DB?: D1DatabaseLike; // transactional claims for player emails (KV has no compare-and-set)
-}
-
-// Codex r6 P2: two overlapping ask-player requests must not both email the player.
-// A D1 row is the atomic claim; a claim older than CLAIM_STALE_MS (worker died mid-send) can be retaken.
-const CLAIM_STALE_MS = 10 * 60 * 1000;
-async function claimSend(db: D1DatabaseLike, key: string): Promise<boolean> {
-  await db.prepare('CREATE TABLE IF NOT EXISTS case_send_claims (key TEXT PRIMARY KEY, claimed_at INTEGER NOT NULL)').run();
-  const now = Date.now();
-  const res = await db
-    .prepare(
-      'INSERT INTO case_send_claims (key, claimed_at) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET claimed_at = excluded.claimed_at WHERE case_send_claims.claimed_at < ?3',
-    )
-    .bind(key, now, now - CLAIM_STALE_MS)
-    .run();
-  return ((res as { meta?: { changes?: number } }).meta?.changes ?? 0) === 1;
-}
-async function releaseSend(db: D1DatabaseLike, key: string): Promise<void> {
-  await db.prepare('DELETE FROM case_send_claims WHERE key = ?1').bind(key).run();
-}
-
-export interface CaseChoiceRecord {
-  issue: number;
-  outcome: CaseReportOutcome;
-  choice: CaseChoice;
-  attempt: number;
-  at: string;
-  picked: boolean; // always false when stored; acks are separate keys
-}
-
-const LATEST_REPORT_PREFIX = 'case-report-latest:';
-export function latestReportKey(issue: number): string {
-  return `${LATEST_REPORT_PREFIX}${issue}`;
-}
-interface LatestReport {
-  outcome: string;
-  attempt: number;
-  sent_at?: string; // ISO time the email went out; orders two sends of the same attempt
-}
-function parseLatest(raw: string | null): LatestReport | null {
-  if (!raw) return null;
-  try {
-    const v = JSON.parse(raw) as LatestReport;
-    return v && typeof v.outcome === 'string' && typeof v.attempt === 'number' ? v : null;
-  } catch {
-    return null;
-  }
-}
-/** One rule for "is this the newest email's decision?" (choice page + Mac pickup list).
- *  Codex r5 P2: no marker (never written, or expired after 90 days) = not current: fail closed. */
-function isCurrentReport(latest: LatestReport | null, outcome: string, attempt: number): boolean {
-  return latest !== null && latest.outcome === outcome && latest.attempt === attempt;
-}
-/** Called after a case-report email goes out: only that email's buttons stay valid. */
-export async function recordLatestReport(
-  env: { PIPELINE_KV: KVNamespace },
-  issue: number,
-  outcome: CaseReportOutcome,
-  attempt: number,
-  sentAt: string,
-): Promise<void> {
-  // Codex r4/r5 P2: never move backwards. Order = (attempt, sent_at), so a delayed send or a
-  // repair retry of an older email never replaces a newer one's marker (that would re-enable
-  // the older email's buttons). KV has no compare-and-set; the Mac sends one report at a time.
-  const current = parseLatest(await env.PIPELINE_KV.get(latestReportKey(issue)));
-  if (current) {
-    if (current.attempt > attempt) return;
-    if (current.attempt === attempt && (current.sent_at ?? '') > sentAt) return;
-  }
-  await env.PIPELINE_KV.put(latestReportKey(issue), JSON.stringify({ outcome, attempt, sent_at: sentAt }), {
-    expirationTtl: CASE_REPORT_KV_TTL_SECONDS,
-  });
+  BBE_DB?: D1DatabaseLike; // choice state + send claims (case-choice-store.ts)
 }
 
 export interface CaseChoiceLink {
@@ -371,18 +294,18 @@ export async function handleCaseChoicePage(
     );
   }
 
-  const choiceKey = `${CASE_CHOICE_KV_PREFIX}${issue}`;
-  let latest: LatestReport | null;
-  let existing: CaseChoiceRecord | null;
-  try {
-    latest = parseLatest(await env.PIPELINE_KV.get(latestReportKey(issue)));
-    existing = parseRecord(await env.PIPELINE_KV.get(choiceKey));
-  } catch (err) {
-    console.error(`case-choice: PIPELINE_KV.get failed for #${issue}:`, err);
+  if (!env.BBE_DB) {
     return messagePage('Not saved', 'Your choice could not be saved. Please tap the email button again.', 503, '#b91c1c');
   }
-  // Codex r2 P2: an older email (earlier outcome or attempt) must not change the current decision.
-  if (!isCurrentReport(latest, outcome, attempt)) {
+  let result: Awaited<ReturnType<typeof saveChoice>>;
+  try {
+    result = await saveChoice(env.BBE_DB, { issue, outcome, choice, attempt });
+  } catch (err) {
+    console.error(`case-choice: save failed for #${issue}:`, err);
+    return messagePage('Not saved', 'Your choice could not be saved. Please tap the email button again.', 503, '#b91c1c');
+  }
+  // An older email (earlier outcome or attempt, or over 90 days old) never changes the current decision.
+  if (result === 'out_of_date') {
     return messagePage(
       'Out of date',
       `This email is out of date. Please use the newest email for bug #${issue}.`,
@@ -390,36 +313,13 @@ export async function handleCaseChoicePage(
       '#b91c1c',
     );
   }
-  // Codex r2 P2: the same choice tapped again (refresh, double tap) keeps its first record,
-  // so once the Mac has acted on it, it never comes back as new.
-  const sameChoice = existing
-    && existing.outcome === outcome
-    && (existing.attempt ?? 1) === attempt
-    && existing.choice === choice;
-  if (sameChoice) {
+  if (result === 'same') {
     return messagePage(
       `Bug #${issue}`,
       `Got it: ${choiceLabel(choice, outcome)}. This was already recorded.`,
       200,
       '#166534',
     );
-  }
-
-  const record: CaseChoiceRecord = {
-    issue,
-    outcome,
-    choice,
-    attempt,
-    at: new Date().toISOString(),
-    picked: false,
-  };
-  try {
-    await env.PIPELINE_KV.put(choiceKey, JSON.stringify(record), {
-      expirationTtl: CASE_REPORT_KV_TTL_SECONDS,
-    });
-  } catch (err) {
-    console.error(`case-choice: PIPELINE_KV.put failed for #${issue}:`, err);
-    return messagePage('Not saved', 'Your choice could not be saved. Please tap the email button again.', 503, '#b91c1c');
   }
   return messagePage(
     `Bug #${issue}`,
@@ -433,51 +333,19 @@ function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: JSON_HEADERS });
 }
 
-function parseRecord(raw: string | null): CaseChoiceRecord | null {
-  if (!raw) return null;
-  try {
-    const value = JSON.parse(raw) as CaseChoiceRecord;
-    if (!value || typeof value.issue !== 'number' || typeof value.at !== 'string') return null;
-    return value;
-  } catch {
-    return null;
-  }
-}
-
 /** GET /api/case-choices: unpicked choices for the Mac. */
 export async function handleCaseChoicesList(request: Request, env: CaseChoiceEnv): Promise<Response> {
   const denied = await authorizeCaseReportBearer(request, env);
   if (denied) return denied;
   if (request.method !== 'GET') return jsonResponse({ error: 'Method not allowed' }, 405);
 
-  const choices: Omit<CaseChoiceRecord, 'picked'>[] = [];
+  if (!env.BBE_DB) return jsonResponse({ error: 'Choice store unavailable' }, 503);
   try {
-    let cursor: string | undefined;
-    do {
-      const page = await env.PIPELINE_KV.list({ prefix: CASE_CHOICE_KV_PREFIX, cursor });
-      for (const key of page.keys) {
-        const record = parseRecord(await env.PIPELINE_KV.get(key.name));
-        if (record && !record.picked && (await env.PIPELINE_KV.get(ackKey(record.issue, record.at))) === null) {
-          // Codex r3 P2: a choice made on an email that a newer report has since replaced is never handed out.
-          const latest = parseLatest(await env.PIPELINE_KV.get(latestReportKey(record.issue)));
-          if (!isCurrentReport(latest, record.outcome, record.attempt ?? 1)) continue;
-          choices.push({
-            issue: record.issue,
-            outcome: record.outcome,
-            choice: record.choice,
-            attempt: record.attempt ?? 1,
-            at: record.at,
-          });
-        }
-      }
-      cursor = page.list_complete ? undefined : (page as { cursor?: string }).cursor;
-    } while (cursor);
+    return jsonResponse({ choices: await listOpenChoices(env.BBE_DB) });
   } catch (err) {
     console.error('case-choices: list failed:', err);
     return jsonResponse({ error: 'Choice store unavailable' }, 503);
   }
-  choices.sort((a, b) => a.at.localeCompare(b.at));
-  return jsonResponse({ choices });
 }
 
 /** POST /api/case-choices/ack {issue, at}: marks that exact choice picked. */
@@ -498,30 +366,18 @@ export async function handleCaseChoicesAck(request: Request, env: CaseChoiceEnv)
     return jsonResponse({ error: 'issue (number) and at (string) are required' }, 400);
   }
 
-  const key = `${CASE_CHOICE_KV_PREFIX}${parsed.issue}`;
-  let record: CaseChoiceRecord | null;
+  if (!env.BBE_DB) return jsonResponse({ error: 'Choice store unavailable' }, 503);
+  let result: Awaited<ReturnType<typeof ackChoice>>;
   try {
-    record = parseRecord(await env.PIPELINE_KV.get(key));
+    result = await ackChoice(env.BBE_DB, parsed.issue, parsed.at);
   } catch (err) {
-    console.error(`case-choices ack: get failed for ${key}:`, err);
+    console.error(`case-choices ack: failed for #${parsed.issue}:`, err);
     return jsonResponse({ error: 'Choice store unavailable' }, 503);
   }
-  if (!record) return jsonResponse({ ok: false, acked: false, reason: 'not-found' }, 404);
-  if (record.at !== parsed.at) {
-    // A newer tap replaced this one: keep it for the next pickup.
-    return jsonResponse({ ok: true, acked: false, reason: 'newer-choice' });
-  }
-  try {
-    if ((await env.PIPELINE_KV.get(ackKey(record.issue, record.at))) !== null) {
-      return jsonResponse({ ok: true, acked: true, already: true });
-    }
-    await env.PIPELINE_KV.put(ackKey(record.issue, record.at), new Date().toISOString(), {
-      expirationTtl: CASE_REPORT_KV_TTL_SECONDS,
-    });
-  } catch (err) {
-    console.error(`case-choices ack: ack write failed for #${record.issue}:`, err);
-    return jsonResponse({ error: 'Choice store unavailable' }, 503);
-  }
+  if (result === 'not-found') return jsonResponse({ ok: false, acked: false, reason: 'not-found' }, 404);
+  // A newer tap replaced this one: keep it for the next pickup.
+  if (result === 'newer-choice') return jsonResponse({ ok: true, acked: false, reason: 'newer-choice' });
+  if (result === 'already') return jsonResponse({ ok: true, acked: true, already: true });
   return jsonResponse({ ok: true, acked: true });
 }
 
@@ -627,7 +483,7 @@ export async function handleCaseAskPlayer(
   }
   // Sent: the claim becomes permanent (never stale), so even a lost KV record cannot resend.
   try {
-    await db.prepare('UPDATE case_send_claims SET claimed_at = ?2 WHERE key = ?1').bind(kvKey, Number.MAX_SAFE_INTEGER).run();
+    await finalizeSend(db, kvKey);
   } catch (err) {
     console.error(`case-ask-player: claim finalize failed for #${issue}:`, err);
   }

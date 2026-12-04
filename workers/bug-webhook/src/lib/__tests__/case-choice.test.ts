@@ -14,7 +14,8 @@ vi.mock('../../bbe', async (importOriginal) => {
 
 import worker from '../../index';
 import * as bbe from '../../bbe';
-import { ackKey, allowedChoices, buildChoiceLinks, signChoice, CASE_CHOICE_KV_PREFIX } from '../case-choice';
+import { allowedChoices, buildChoiceLinks, signChoice } from '../case-choice';
+import { createSqliteD1, type SqliteDb } from './sqlite-d1';
 import { buildCaseReportEmail, type CaseReportPayload } from '../case-report-email';
 
 const TOKEN = 'test-case-report-secret-token-2026';
@@ -40,35 +41,35 @@ function createMockKV(initial: Record<string, string> = {}) {
   return { store, kv };
 }
 
-// In-memory D1 for the ask-player claim table (only the statements case-choice.ts uses).
-function createMockD1() {
-  const rows = new Map<string, number>();
-  const prepare = (sql: string) => {
-    let args: unknown[] = [];
-    const stmt = {
-      bind: (...a: unknown[]) => ((args = a), stmt),
-      first: async () => null,
-      all: async () => ({ results: [], success: true, meta: {} }),
-      run: async () => {
-        let changes = 0;
-        if (sql.startsWith('INSERT INTO case_send_claims')) {
-          const [key, now, staleBefore] = args as [string, number, number];
-          const cur = rows.get(key);
-          if (cur === undefined || cur < staleBefore) {
-            rows.set(key, now);
-            changes = 1;
-          }
-        } else if (sql.startsWith('DELETE FROM case_send_claims')) {
-          changes = rows.delete(args[0] as string) ? 1 : 0;
-        } else if (sql.startsWith('UPDATE case_send_claims')) {
-          if (rows.has(args[0] as string)) rows.set(args[0] as string, args[1] as number);
-        }
-        return { results: [], success: true, meta: { changes } };
-      },
-    };
-    return stmt;
-  };
-  return { rows, db: { prepare } };
+// D1 state helpers over the real SQLite behind env.BBE_DB.
+type TestEnv = { __sqlite: SqliteDb };
+const RECENT = () => new Date().toISOString();
+function ensure(env: unknown) {
+  const raw = (env as TestEnv).__sqlite;
+  raw.exec('CREATE TABLE IF NOT EXISTS case_report_latest (issue INTEGER PRIMARY KEY, outcome TEXT NOT NULL, attempt INTEGER NOT NULL, sent_at TEXT NOT NULL)');
+  raw.exec('CREATE TABLE IF NOT EXISTS case_choices (issue INTEGER PRIMARY KEY, outcome TEXT NOT NULL, choice TEXT NOT NULL, attempt INTEGER NOT NULL, at TEXT NOT NULL, acked_at TEXT)');
+  return raw;
+}
+function setLatest(env: unknown, issue: number, outcome: string, attempt: number, sentAt: string = RECENT()) {
+  ensure(env).prepare('INSERT OR REPLACE INTO case_report_latest VALUES (?, ?, ?, ?)').run(issue, outcome, attempt, sentAt);
+}
+function getLatest(env: unknown, issue: number) {
+  return ensure(env).prepare('SELECT outcome, attempt, sent_at FROM case_report_latest WHERE issue = ?').get(issue) as
+    | { outcome: string; attempt: number; sent_at: string }
+    | undefined;
+}
+function setChoice(env: unknown, c: { issue: number; outcome: string; choice: string; attempt?: number; at: string; picked?: boolean }) {
+  ensure(env)
+    .prepare('INSERT OR REPLACE INTO case_choices VALUES (?, ?, ?, ?, ?, ?)')
+    .run(c.issue, c.outcome, c.choice, c.attempt ?? 1, c.at, c.picked ? RECENT() : null);
+}
+function getChoice(env: unknown, issue: number) {
+  return ensure(env).prepare('SELECT * FROM case_choices WHERE issue = ?').get(issue) as
+    | { issue: number; outcome: string; choice: string; attempt: number; at: string; acked_at: string | null }
+    | undefined;
+}
+function countChoices(env: unknown): number {
+  return Number((ensure(env).prepare('SELECT COUNT(*) AS n FROM case_choices').get() as { n: number }).n);
 }
 
 function createEnv(overrides: Record<string, unknown> = {}) {
@@ -83,7 +84,10 @@ function createEnv(overrides: Record<string, unknown> = {}) {
       CASE_REPORT_TOKEN: TOKEN,
       CASE_CHOICE_SECRET: SECRET,
       PIPELINE_KV: kv,
-      BBE_DB: createMockD1().db,
+      ...(() => {
+        const d1 = createSqliteD1();
+        return { BBE_DB: d1.db, __sqlite: d1.raw };
+      })(),
       ...overrides,
     },
   };
@@ -199,12 +203,12 @@ describe('/api/case-choice', () => {
     const html = await resp.text();
     expect(html).toContain('Ship the fix for bug #775?');
     expect(html).toContain('method="POST"');
-    expect(store.size).toBe(0);
+    expect(countChoices(env)).toBe(0);
   });
 
   it('POST with a good sig stores the choice', async () => {
     const { env, store } = createEnv();
-    store.set('case-report-latest:775', JSON.stringify({ outcome: 'fix_ready', attempt: 1, sent_at: '2026-12-04T09:00:00.000Z' }));
+    setLatest(env, 775, 'fix_ready', 1, '2026-12-04T09:00:00.000Z');
     const resp = await call(
       new Request(`${ORIGIN}/api/case-choice`, {
         method: 'POST',
@@ -214,8 +218,8 @@ describe('/api/case-choice', () => {
       env,
     );
     expect(resp.status).toBe(200);
-    const rec = JSON.parse(store.get(`${CASE_CHOICE_KV_PREFIX}775`) || '{}');
-    expect(rec).toMatchObject({ issue: 775, outcome: 'fix_ready', choice: 'ship', picked: false });
+    const rec = (getChoice(env, 775) ?? {});
+    expect(rec).toMatchObject({ issue: 775, outcome: 'fix_ready', choice: 'ship', acked_at: null });
   });
 
   it('wrong or missing sig = 403 and nothing stored', async () => {
@@ -246,12 +250,12 @@ describe('/api/case-choice', () => {
       env,
     );
     expect(swapped.status).toBe(403);
-    expect(store.size).toBe(0);
+    expect(countChoices(env)).toBe(0);
   });
 
   it('an older email (other outcome or attempt) is refused; the newest one works', async () => {
     const { env, store } = createEnv();
-    store.set('case-report-latest:775', JSON.stringify({ outcome: 'fix_ready', attempt: 2 }));
+    setLatest(env, 775, 'fix_ready', 2);
     const post = async (q: string) =>
       call(new Request(`${ORIGIN}/api/case-choice`, {
         method: 'POST',
@@ -260,14 +264,14 @@ describe('/api/case-choice', () => {
       }), env);
     expect((await post(await choiceQuery(775, 'fix_ready', 'ship'))).status).toBe(409);
     expect((await post(await choiceQuery(775, 'needs_person', 'change_anyway', undefined, 2))).status).toBe(409);
-    expect(store.has(`${CASE_CHOICE_KV_PREFIX}775`)).toBe(false);
+    expect((getChoice(env, 775) !== undefined)).toBe(false);
     expect((await post(await choiceQuery(775, 'fix_ready', 'ship', undefined, 2))).status).toBe(200);
-    expect(JSON.parse(store.get(`${CASE_CHOICE_KV_PREFIX}775`)!).attempt).toBe(2);
+    expect(getChoice(env, 775)!.attempt).toBe(2);
   });
 
   it('the same choice tapped again keeps its first record (no new at)', async () => {
     const { env, store } = createEnv();
-    store.set('case-report-latest:775', JSON.stringify({ outcome: 'fix_ready', attempt: 1, sent_at: '2026-12-04T09:00:00.000Z' }));
+    setLatest(env, 775, 'fix_ready', 1, '2026-12-04T09:00:00.000Z');
     const post = async () =>
       call(new Request(`${ORIGIN}/api/case-choice`, {
         method: 'POST',
@@ -275,12 +279,12 @@ describe('/api/case-choice', () => {
         body: await choiceQuery(775, 'fix_ready', 'ship'),
       }), env);
     await post();
-    const first = store.get(`${CASE_CHOICE_KV_PREFIX}775`);
+    const first = JSON.stringify(getChoice(env, 775));
     await new Promise((r) => setTimeout(r, 5));
     const again = await post();
     expect(again.status).toBe(200);
     expect(await again.text()).toContain('already recorded');
-    expect(store.get(`${CASE_CHOICE_KV_PREFIX}775`)).toBe(first);
+    expect(JSON.stringify(getChoice(env, 775))).toBe(first);
   });
 
   it('a successful case-report email marks itself as the latest', async () => {
@@ -290,19 +294,19 @@ describe('/api/case-choice', () => {
       headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(payload({ outcome: 'needs_person', branch: null, attempt: 3 })),
     }), env);
-    expect(JSON.parse(store.get('case-report-latest:775')!)).toMatchObject({ outcome: 'needs_person', attempt: 3 });
+    expect(getLatest(env, 775)).toMatchObject({ outcome: 'needs_person', attempt: 3 });
   });
 
   it('a failed latest-report write returns 503 and the retry repairs it without a second email', async () => {
     const { env, store } = createEnv();
-    store.set('case-report-latest:775', JSON.stringify({ outcome: 'fix_ready', attempt: 2 }));
-    const kv = env.PIPELINE_KV as unknown as { put: ReturnType<typeof vi.fn> };
-    const realPut = kv.put.getMockImplementation()!;
+    setLatest(env, 775, 'fix_ready', 2);
+    const db = env.BBE_DB as unknown as { prepare: (q: string) => unknown };
+    const realPrepare = db.prepare.bind(db);
     let failLatest = true;
-    kv.put.mockImplementation(async (key: string, value: string) => {
-      if (key === 'case-report-latest:775' && failLatest) throw new Error('injected');
-      return realPut(key, value);
-    });
+    db.prepare = (q: string) => {
+      if (failLatest && q.includes('INSERT INTO case_report_latest')) throw new Error('injected');
+      return realPrepare(q);
+    };
     const send = () =>
       call(new Request('https://w.example/api/case-report', {
         method: 'POST',
@@ -318,13 +322,13 @@ describe('/api/case-choice', () => {
     expect(retry.status).toBe(200);
     expect(await retry.json()).toMatchObject({ duplicate: true });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(store.get('case-report-latest:775')!)).toMatchObject({ outcome: 'fix_ready', attempt: 3 });
+    expect(getLatest(env, 775)).toMatchObject({ outcome: 'fix_ready', attempt: 3 });
     expect(JSON.parse(store.get('case-report:775:fix_ready:a3')!).latest_recorded).toBe(true);
   });
 
   it('an older attempt sent or repaired late never replaces a newer latest marker', async () => {
     const { env, store } = createEnv();
-    store.set('case-report-latest:775', JSON.stringify({ outcome: 'needs_person', attempt: 3, sent_at: '2026-12-04T09:00:00.000Z' }));
+    setLatest(env, 775, 'needs_person', 3, '2026-12-04T09:00:00.000Z');
     store.set('case-report:775:fix_ready:a2', JSON.stringify({ issue: 775, outcome: 'fix_ready', latest_recorded: false }));
     const send = (attempt: number) =>
       call(new Request('https://w.example/api/case-report', {
@@ -333,7 +337,7 @@ describe('/api/case-choice', () => {
         body: JSON.stringify(payload({ attempt })),
       }), env);
     expect((await send(2)).status).toBe(200);
-    expect(JSON.parse(store.get('case-report-latest:775')!)).toMatchObject({ outcome: 'needs_person', attempt: 3 });
+    expect(getLatest(env, 775)).toMatchObject({ outcome: 'needs_person', attempt: 3 });
     const old = await call(new Request(`${ORIGIN}/api/case-choice`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -344,7 +348,7 @@ describe('/api/case-choice', () => {
 
   it('a repair of an earlier send of the same attempt never replaces a later send', async () => {
     const { env, store } = createEnv();
-    store.set('case-report-latest:775', JSON.stringify({ outcome: 'fix_ready', attempt: 2, sent_at: '2026-12-04T12:00:00.000Z' }));
+    setLatest(env, 775, 'fix_ready', 2, '2026-12-04T12:00:00.000Z');
     store.set('case-report:775:needs_info:a2', JSON.stringify({ issue: 775, outcome: 'needs_info', sent_at: '2026-12-04T11:00:00.000Z', latest_recorded: false }));
     const retry = await call(new Request('https://w.example/api/case-report', {
       method: 'POST',
@@ -352,7 +356,7 @@ describe('/api/case-choice', () => {
       body: JSON.stringify(payload({ outcome: 'needs_info', branch: null, attempt: 2 })),
     }), env);
     expect(retry.status).toBe(200);
-    expect(JSON.parse(store.get('case-report-latest:775')!)).toMatchObject({ outcome: 'fix_ready', attempt: 2 });
+    expect(getLatest(env, 775)).toMatchObject({ outcome: 'fix_ready', attempt: 2 });
   });
 
   it('no latest marker (never written or expired) = the email is refused and nothing is stored', async () => {
@@ -363,17 +367,63 @@ describe('/api/case-choice', () => {
       body: await choiceQuery(775, 'fix_ready', 'ship'),
     }), env);
     expect(resp.status).toBe(409);
-    expect(store.has(`${CASE_CHOICE_KV_PREFIX}775`)).toBe(false);
-    store.set(`${CASE_CHOICE_KV_PREFIX}775`, JSON.stringify({ issue: 775, outcome: 'fix_ready', choice: 'ship', attempt: 1, at: '2026-12-04T10:00:00.000Z', picked: false }));
+    expect((getChoice(env, 775) !== undefined)).toBe(false);
+    setChoice(env, { issue: 775, outcome: 'fix_ready', choice: 'ship', attempt: 1, at: '2026-12-04T10:00:00.000Z', picked: false });
     const list = (await (await call(new Request(`${ORIGIN}/api/case-choices`, { headers: { Authorization: `Bearer ${TOKEN}` } }), env)).json()) as { choices: unknown[] };
     expect(list.choices).toEqual([]);
+  });
+
+  it('two identical taps at once keep one record; after the ack it never comes back (Codex r7)', async () => {
+    const { env } = createEnv();
+    setLatest(env, 775, 'fix_ready', 1);
+    const tap = async () =>
+      call(new Request(`${ORIGIN}/api/case-choice`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: await choiceQuery(775, 'fix_ready', 'ship'),
+      }), env);
+    await Promise.all([tap(), tap()]);
+    const auth = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
+    const list = (await (await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env)).json()) as { choices: { at: string }[] };
+    expect(list.choices).toHaveLength(1);
+    await call(new Request(`${ORIGIN}/api/case-choices/ack`, { method: 'POST', headers: auth, body: JSON.stringify({ issue: 775, at: list.choices[0].at }) }), env);
+    await tap();
+    const after = (await (await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env)).json()) as { choices: unknown[] };
+    expect(after.choices).toEqual([]);
+  });
+
+  it('an email over 90 days old is out of date (Codex r5)', async () => {
+    const { env } = createEnv();
+    setLatest(env, 775, 'fix_ready', 1, new Date(Date.now() - 100 * 24 * 3600 * 1000).toISOString());
+    const resp = await call(new Request(`${ORIGIN}/api/case-choice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: await choiceQuery(775, 'fix_ready', 'ship'),
+    }), env);
+    expect(resp.status).toBe(409);
+    expect(countChoices(env)).toBe(0);
+  });
+
+  it('two overlapping case-report requests send one owner email', async () => {
+    const { env } = createEnv();
+    const send = () =>
+      call(new Request('https://w.example/api/case-report', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload({ attempt: 4 })),
+      }), env);
+    const [a, b] = await Promise.all([send(), send()]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // The loser sees either "in progress" (503, retried) or the finished send (200 duplicate).
+    expect([200, 503]).toContain(a.status);
+    expect([200, 503]).toContain(b.status);
   });
 
   it('a choice not allowed for the outcome = 400', async () => {
     const { env, store } = createEnv();
     const resp = await call(new Request(`${ORIGIN}/api/case-choice?${await choiceQuery(773, 'not_a_bug', 'ship')}`), env);
     expect(resp.status).toBe(400);
-    expect(store.size).toBe(0);
+    expect(countChoices(env)).toBe(0);
   });
 
   it('no secret configured = 503', async () => {
@@ -403,9 +453,9 @@ describe('/api/case-choices list + ack', () => {
 
   it('lists unpicked choices; ack marks the exact one picked; an old at leaves the newer choice', async () => {
     const { env, store } = createEnv();
-    store.set('case-report-latest:775', JSON.stringify({ outcome: 'fix_ready', attempt: 1, sent_at: '2026-12-04T09:00:00.000Z' }));
-    store.set(`${CASE_CHOICE_KV_PREFIX}775`, JSON.stringify({ issue: 775, outcome: 'fix_ready', choice: 'ship', at: '2026-12-04T10:00:00.000Z', picked: false }));
-    store.set(`${CASE_CHOICE_KV_PREFIX}773`, JSON.stringify({ issue: 773, outcome: 'not_a_bug', choice: 'leave_it', at: '2026-12-04T09:00:00.000Z', picked: true }));
+    setLatest(env, 775, 'fix_ready', 1, '2026-12-04T09:00:00.000Z');
+    setChoice(env, { issue: 775, outcome: 'fix_ready', choice: 'ship', at: '2026-12-04T10:00:00.000Z', picked: false });
+    setChoice(env, { issue: 773, outcome: 'not_a_bug', choice: 'leave_it', at: '2026-12-04T09:00:00.000Z', picked: true });
 
     const list = await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env);
     expect(list.status).toBe(200);
@@ -417,7 +467,7 @@ describe('/api/case-choices list + ack', () => {
       env,
     );
     expect(await old.json()).toMatchObject({ acked: false, reason: 'newer-choice' });
-    expect(JSON.parse(store.get(`${CASE_CHOICE_KV_PREFIX}775`)!).picked).toBe(false);
+    expect(getChoice(env, 775)!.acked_at).toBeNull();
 
     const ok = await call(
       new Request(`${ORIGIN}/api/case-choices/ack`, { method: 'POST', headers: auth, body: JSON.stringify({ issue: 775, at: '2026-12-04T10:00:00.000Z' }) }),
@@ -425,25 +475,25 @@ describe('/api/case-choices list + ack', () => {
     );
     expect(await ok.json()).toMatchObject({ acked: true });
     // The ack is its own key: the choice record itself is never rewritten.
-    expect(store.has(ackKey(775, '2026-12-04T10:00:00.000Z'))).toBe(true);
-    expect(JSON.parse(store.get(`${CASE_CHOICE_KV_PREFIX}775`)!).choice).toBe('ship');
+    expect(getChoice(env, 775)!.acked_at).not.toBeNull();
+    expect(getChoice(env, 775)!.choice).toBe('ship');
 
     const after = (await (await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env)).json()) as { choices: unknown[] };
     expect(after.choices).toEqual([]);
 
     // A newer tap after the ack shows up again.
-    store.set(`${CASE_CHOICE_KV_PREFIX}775`, JSON.stringify({ issue: 775, outcome: 'fix_ready', choice: 'dont_ship', at: '2026-12-04T11:00:00.000Z', picked: false }));
+    setChoice(env, { issue: 775, outcome: 'fix_ready', choice: 'dont_ship', at: '2026-12-04T11:00:00.000Z', picked: false });
     const again = (await (await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env)).json()) as { choices: { choice: string }[] };
     expect(again.choices.map((c) => c.choice)).toEqual(['dont_ship']);
   });
 
   it('a choice from an email that a newer report replaced is not handed to the Mac', async () => {
     const { env, store } = createEnv();
-    store.set(`${CASE_CHOICE_KV_PREFIX}775`, JSON.stringify({ issue: 775, outcome: 'fix_ready', choice: 'ship', attempt: 1, at: '2026-12-04T10:00:00.000Z', picked: false }));
-    store.set('case-report-latest:775', JSON.stringify({ outcome: 'needs_person', attempt: 2 }));
+    setChoice(env, { issue: 775, outcome: 'fix_ready', choice: 'ship', attempt: 1, at: '2026-12-04T10:00:00.000Z', picked: false });
+    setLatest(env, 775, 'needs_person', 2);
     const list = (await (await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env)).json()) as { choices: unknown[] };
     expect(list.choices).toEqual([]);
-    store.set('case-report-latest:775', JSON.stringify({ outcome: 'fix_ready', attempt: 1 }));
+    setLatest(env, 775, 'fix_ready', 1);
     const current = (await (await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env)).json()) as { choices: unknown[] };
     expect(current.choices).toHaveLength(1);
   });
