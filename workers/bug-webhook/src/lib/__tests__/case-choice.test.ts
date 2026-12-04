@@ -203,6 +203,9 @@ describe('/api/case-choice', () => {
     const html = await resp.text();
     expect(html).toContain('Ship the fix for bug #775?');
     expect(html).toContain('method="POST"');
+    // Readable on a phone: the page sets the phone width and uses large text (Ra'uf 2026-12-04).
+    expect(html).toContain('<meta name="viewport" content="width=device-width,initial-scale=1">');
+    expect(html).toMatch(/<button[^>]*font-size:20px/);
     expect(countChoices(env)).toBe(0);
   });
 

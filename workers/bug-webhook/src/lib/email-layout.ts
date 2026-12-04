@@ -83,7 +83,7 @@ export function renderEmailFooter(subtitle: string): string {
 
 export function renderEmailShell(options: EmailShellOptions): string {
   return `<!DOCTYPE html>
-<html><head><meta charset="utf-8"></head>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
 <body style="margin:0;padding:0;background:#fffdf8;">
   <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:600px;margin:0 auto;padding:14px;background:#fffdf8;">
     ${options.headerHtml}

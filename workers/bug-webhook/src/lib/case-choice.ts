@@ -193,7 +193,7 @@ function pageResponse(title: string, bodyHtml: string, status: number, headerBg 
 function messagePage(title: string, message: string, status: number, headerBg?: string): Response {
   return pageResponse(
     title,
-    `<p style="margin:0;font-size:16px;color:#222222;line-height:1.5;">${escapeHtml(message)}</p>`,
+    `<p style="margin:0;font-size:19px;color:#222222;line-height:1.5;">${escapeHtml(message)}</p>`,
     status,
     headerBg,
   );
@@ -286,10 +286,10 @@ export async function handleCaseChoicePage(
     const hidden = fields
       .map(([name, value]) => `<input type="hidden" name="${name}" value="${escapeHtml(value)}">`)
       .join('');
-    const form = `<form method="POST" action="/api/case-choice" style="margin:20px 0 0 0;text-align:center;">${hidden}<button type="submit" style="display:inline-block;padding:14px 24px;background:#166534;color:#ffffff;border:none;border-radius:8px;font-size:16px;font-weight:700;cursor:pointer;">${escapeHtml(`Yes: ${choiceLabel(choice, outcome)}`)}</button></form>`;
+    const form = `<form method="POST" action="/api/case-choice" style="margin:20px 0 0 0;text-align:center;">${hidden}<button type="submit" style="display:block;width:100%;padding:18px 20px;background:#166534;color:#ffffff;border:none;border-radius:10px;font-size:20px;font-weight:700;cursor:pointer;">${escapeHtml(`Yes: ${choiceLabel(choice, outcome)}`)}</button></form>`;
     return pageResponse(
       `Bug #${issue}`,
-      `<p style="margin:0;font-size:17px;color:#222222;font-weight:600;line-height:1.5;">${escapeHtml(confirmQuestion(choice, outcome, issue))}</p>${form}<p style="margin:16px 0 0 0;font-size:13px;color:#666666;text-align:center;">Nothing happens until you tap the button.</p>`,
+      `<p style="margin:0;font-size:21px;color:#222222;font-weight:600;line-height:1.45;">${escapeHtml(confirmQuestion(choice, outcome, issue))}</p>${form}<p style="margin:16px 0 0 0;font-size:16px;color:#555555;text-align:center;">Nothing happens until you tap the button.</p>`,
       200,
     );
   }
