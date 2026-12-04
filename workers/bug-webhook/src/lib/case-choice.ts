@@ -61,8 +61,38 @@ export interface CaseChoiceRecord {
   issue: number;
   outcome: CaseReportOutcome;
   choice: CaseChoice;
+  attempt: number;
   at: string;
   picked: boolean; // always false when stored; acks are separate keys
+}
+
+const LATEST_REPORT_PREFIX = 'case-report-latest:';
+export function latestReportKey(issue: number): string {
+  return `${LATEST_REPORT_PREFIX}${issue}`;
+}
+interface LatestReport {
+  outcome: string;
+  attempt: number;
+}
+function parseLatest(raw: string | null): LatestReport | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as LatestReport;
+    return v && typeof v.outcome === 'string' && typeof v.attempt === 'number' ? v : null;
+  } catch {
+    return null;
+  }
+}
+/** Called after a case-report email goes out: only that email's buttons stay valid. */
+export async function recordLatestReport(
+  env: { PIPELINE_KV: KVNamespace },
+  issue: number,
+  outcome: CaseReportOutcome,
+  attempt: number,
+): Promise<void> {
+  await env.PIPELINE_KV.put(latestReportKey(issue), JSON.stringify({ outcome, attempt }), {
+    expirationTtl: CASE_REPORT_KV_TTL_SECONDS,
+  });
 }
 
 export interface CaseChoiceLink {
@@ -127,6 +157,7 @@ export async function signChoice(
   secret: string,
   issue: number,
   outcome: CaseReportOutcome,
+  attempt: number,
   choice: CaseChoice,
 ): Promise<string> {
   const enc = new TextEncoder();
@@ -137,7 +168,7 @@ export async function signChoice(
     false,
     ['sign'],
   );
-  const mac = await crypto.subtle.sign('HMAC', key, enc.encode(`${issue}|${outcome}|${choice}`));
+  const mac = await crypto.subtle.sign('HMAC', key, enc.encode(`${issue}|${outcome}|${attempt}|${choice}`));
   return toHex(mac);
 }
 
@@ -154,16 +185,18 @@ export async function buildChoiceLinks(
   origin: string,
   issue: number,
   outcome: CaseReportOutcome,
+  attempt = 1,
 ): Promise<CaseChoiceLink[]> {
   if (!hasSecret(env)) return [];
   const choices = allowedChoices(outcome);
   const links: CaseChoiceLink[] = [];
   for (let i = 0; i < choices.length; i++) {
     const choice = choices[i];
-    const sig = await signChoice(env.CASE_CHOICE_SECRET, issue, outcome, choice);
+    const sig = await signChoice(env.CASE_CHOICE_SECRET, issue, outcome, attempt, choice);
     const params = new URLSearchParams({
       issue: String(issue),
       outcome,
+      attempt: String(attempt),
       choice,
       sig,
     });
@@ -211,6 +244,7 @@ function messagePage(title: string, message: string, status: number, headerBg?: 
 interface ParsedChoiceParams {
   issue: number;
   outcome: CaseReportOutcome;
+  attempt: number;
   choice: CaseChoice;
   sig: string;
 }
@@ -222,6 +256,10 @@ function parseChoiceParams(
   const outcome = params.get('outcome') || '';
   const choice = params.get('choice') || '';
   const sig = params.get('sig') || '';
+  const attemptRaw = params.get('attempt') || '';
+  if (!/^[0-9]{1,4}$/.test(attemptRaw) || Number(attemptRaw) <= 0) {
+    return { ok: false, status: 400, message: 'This link is not complete.' };
+  }
   if (!/^[0-9]{1,9}$/.test(issueRaw) || Number(issueRaw) <= 0) {
     return { ok: false, status: 400, message: 'This link is not complete.' };
   }
@@ -239,6 +277,7 @@ function parseChoiceParams(
     value: {
       issue: Number(issueRaw),
       outcome: outcome as CaseReportOutcome,
+      attempt: Number(attemptRaw),
       choice: choice as CaseChoice,
       sig,
     },
@@ -272,18 +311,22 @@ export async function handleCaseChoicePage(
   if (!parsed.ok) {
     return messagePage('Link problem', parsed.message, parsed.status, '#b91c1c');
   }
-  const { issue, outcome, choice, sig } = parsed.value;
-  const expected = await signChoice(env.CASE_CHOICE_SECRET, issue, outcome, choice);
+  const { issue, outcome, attempt, choice, sig } = parsed.value;
+  const expected = await signChoice(env.CASE_CHOICE_SECRET, issue, outcome, attempt, choice);
   if (!(await timingSafeEqualStrings(sig, expected))) {
     return messagePage('Link problem', 'This link is not valid.', 403, '#b91c1c');
   }
 
   if (request.method === 'GET') {
-    const hidden = (['issue', 'outcome', 'choice', 'sig'] as const)
-      .map((name) => {
-        const value = name === 'issue' ? String(issue) : name === 'outcome' ? outcome : name === 'choice' ? choice : sig;
-        return `<input type="hidden" name="${name}" value="${escapeHtml(value)}">`;
-      })
+    const fields: [string, string][] = [
+      ['issue', String(issue)],
+      ['outcome', outcome],
+      ['attempt', String(attempt)],
+      ['choice', choice],
+      ['sig', sig],
+    ];
+    const hidden = fields
+      .map(([name, value]) => `<input type="hidden" name="${name}" value="${escapeHtml(value)}">`)
       .join('');
     const form = `<form method="POST" action="/api/case-choice" style="margin:20px 0 0 0;text-align:center;">${hidden}<button type="submit" style="display:inline-block;padding:14px 24px;background:#166534;color:#ffffff;border:none;border-radius:8px;font-size:16px;font-weight:700;cursor:pointer;">${escapeHtml(`Yes: ${choiceLabel(choice, outcome)}`)}</button></form>`;
     return pageResponse(
@@ -293,15 +336,50 @@ export async function handleCaseChoicePage(
     );
   }
 
+  const choiceKey = `${CASE_CHOICE_KV_PREFIX}${issue}`;
+  let latest: LatestReport | null;
+  let existing: CaseChoiceRecord | null;
+  try {
+    latest = parseLatest(await env.PIPELINE_KV.get(latestReportKey(issue)));
+    existing = parseRecord(await env.PIPELINE_KV.get(choiceKey));
+  } catch (err) {
+    console.error(`case-choice: PIPELINE_KV.get failed for #${issue}:`, err);
+    return messagePage('Not saved', 'Your choice could not be saved. Please tap the email button again.', 503, '#b91c1c');
+  }
+  // Codex r2 P2: an older email (earlier outcome or attempt) must not change the current decision.
+  if (latest && (latest.outcome !== outcome || latest.attempt !== attempt)) {
+    return messagePage(
+      'Out of date',
+      `This email is out of date. Please use the newest email for bug #${issue}.`,
+      409,
+      '#b91c1c',
+    );
+  }
+  // Codex r2 P2: the same choice tapped again (refresh, double tap) keeps its first record,
+  // so once the Mac has acted on it, it never comes back as new.
+  const sameChoice = existing
+    && existing.outcome === outcome
+    && (existing.attempt ?? 1) === attempt
+    && existing.choice === choice;
+  if (sameChoice) {
+    return messagePage(
+      `Bug #${issue}`,
+      `Got it: ${choiceLabel(choice, outcome)}. This was already recorded.`,
+      200,
+      '#166534',
+    );
+  }
+
   const record: CaseChoiceRecord = {
     issue,
     outcome,
     choice,
+    attempt,
     at: new Date().toISOString(),
     picked: false,
   };
   try {
-    await env.PIPELINE_KV.put(`${CASE_CHOICE_KV_PREFIX}${issue}`, JSON.stringify(record), {
+    await env.PIPELINE_KV.put(choiceKey, JSON.stringify(record), {
       expirationTtl: CASE_REPORT_KV_TTL_SECONDS,
     });
   } catch (err) {
@@ -345,7 +423,13 @@ export async function handleCaseChoicesList(request: Request, env: CaseChoiceEnv
       for (const key of page.keys) {
         const record = parseRecord(await env.PIPELINE_KV.get(key.name));
         if (record && !record.picked && (await env.PIPELINE_KV.get(ackKey(record.issue, record.at))) === null) {
-          choices.push({ issue: record.issue, outcome: record.outcome, choice: record.choice, at: record.at });
+          choices.push({
+            issue: record.issue,
+            outcome: record.outcome,
+            choice: record.choice,
+            attempt: record.attempt ?? 1,
+            at: record.at,
+          });
         }
       }
       cursor = page.list_complete ? undefined : (page as { cursor?: string }).cursor;

@@ -65,9 +65,9 @@ function ctx(): ExecutionContext {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const call = (req: Request, env: any) => worker.fetch(req, env, ctx());
 
-async function choiceQuery(issue: number, outcome: string, choice: string, sig?: string): Promise<string> {
-  const s = sig ?? (await signChoice(SECRET, issue, outcome as never, choice as never));
-  return new URLSearchParams({ issue: String(issue), outcome, choice, sig: s }).toString();
+async function choiceQuery(issue: number, outcome: string, choice: string, sig?: string, attempt = 1): Promise<string> {
+  const s = sig ?? (await signChoice(SECRET, issue, outcome as never, attempt, choice as never));
+  return new URLSearchParams({ issue: String(issue), outcome, attempt: String(attempt), choice, sig: s }).toString();
 }
 
 function payload(overrides: Partial<CaseReportPayload> = {}): CaseReportPayload {
@@ -108,7 +108,7 @@ describe('choice buttons in the case-report email', () => {
     const email = buildCaseReportEmail(payload(), links);
     expect(email.html).toContain('Ship this fix');
     expect(email.html).toContain('Don&#39;t ship');
-    expect(email.html).toContain(`${ORIGIN}/api/case-choice?issue=775&amp;outcome=fix_ready&amp;choice=ship&amp;sig=`);
+    expect(email.html).toContain(`${ORIGIN}/api/case-choice?issue=775&amp;outcome=fix_ready&amp;attempt=1&amp;choice=ship&amp;sig=`);
     expect(email.html).not.toContain('<b>stayed</b>');
     expect(email.text).toContain('YOUR CHOICE');
 
@@ -188,10 +188,10 @@ describe('/api/case-choice', () => {
 
   it('wrong or missing sig = 403 and nothing stored', async () => {
     const { env, store } = createEnv();
-    const bad = await signChoice('other-secret', 775, 'fix_ready', 'ship');
+    const bad = await signChoice('other-secret', 775, 'fix_ready', 1, 'ship');
     for (const query of [
       await choiceQuery(775, 'fix_ready', 'ship', bad),
-      'issue=775&outcome=fix_ready&choice=ship',
+      'issue=775&outcome=fix_ready&attempt=1&choice=ship',
     ]) {
       const resp = await call(
         new Request(`${ORIGIN}/api/case-choice`, {
@@ -204,7 +204,7 @@ describe('/api/case-choice', () => {
       expect(resp.status).toBe(403);
     }
     // A sig for one choice does not work for another.
-    const shipSig = await signChoice(SECRET, 775, 'fix_ready', 'ship');
+    const shipSig = await signChoice(SECRET, 775, 'fix_ready', 1, 'ship');
     const swapped = await call(
       new Request(`${ORIGIN}/api/case-choice`, {
         method: 'POST',
@@ -215,6 +215,49 @@ describe('/api/case-choice', () => {
     );
     expect(swapped.status).toBe(403);
     expect(store.size).toBe(0);
+  });
+
+  it('an older email (other outcome or attempt) is refused; the newest one works', async () => {
+    const { env, store } = createEnv();
+    store.set('case-report-latest:775', JSON.stringify({ outcome: 'fix_ready', attempt: 2 }));
+    const post = async (q: string) =>
+      call(new Request(`${ORIGIN}/api/case-choice`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: q,
+      }), env);
+    expect((await post(await choiceQuery(775, 'fix_ready', 'ship'))).status).toBe(409);
+    expect((await post(await choiceQuery(775, 'needs_person', 'change_anyway', undefined, 2))).status).toBe(409);
+    expect(store.has(`${CASE_CHOICE_KV_PREFIX}775`)).toBe(false);
+    expect((await post(await choiceQuery(775, 'fix_ready', 'ship', undefined, 2))).status).toBe(200);
+    expect(JSON.parse(store.get(`${CASE_CHOICE_KV_PREFIX}775`)!).attempt).toBe(2);
+  });
+
+  it('the same choice tapped again keeps its first record (no new at)', async () => {
+    const { env, store } = createEnv();
+    const post = async () =>
+      call(new Request(`${ORIGIN}/api/case-choice`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: await choiceQuery(775, 'fix_ready', 'ship'),
+      }), env);
+    await post();
+    const first = store.get(`${CASE_CHOICE_KV_PREFIX}775`);
+    await new Promise((r) => setTimeout(r, 5));
+    const again = await post();
+    expect(again.status).toBe(200);
+    expect(await again.text()).toContain('already recorded');
+    expect(store.get(`${CASE_CHOICE_KV_PREFIX}775`)).toBe(first);
+  });
+
+  it('a successful case-report email marks itself as the latest', async () => {
+    const { env, store } = createEnv();
+    await call(new Request('https://w.example/api/case-report', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload({ outcome: 'needs_person', branch: null, attempt: 3 })),
+    }), env);
+    expect(JSON.parse(store.get('case-report-latest:775')!)).toEqual({ outcome: 'needs_person', attempt: 3 });
   });
 
   it('a choice not allowed for the outcome = 400', async () => {

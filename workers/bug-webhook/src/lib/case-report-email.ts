@@ -10,7 +10,7 @@ import {
   renderEmailShell,
 } from './email-layout';
 import { sendOwnerEmail, type SendOwnerEmailEnv } from './send-owner-email';
-import { buildChoiceLinks, type CaseChoiceLink } from './case-choice';
+import { buildChoiceLinks, recordLatestReport, type CaseChoiceLink } from './case-choice';
 
 export const CASE_REPORT_OUTCOMES = [
   'fix_ready',
@@ -784,7 +784,8 @@ export async function handleCaseReportRequest(
   }
 
   const payload = validation.data;
-  const choiceLinks = await buildChoiceLinks(env, url.origin, payload.issue, payload.outcome);
+  const attempt = payload.attempt && payload.attempt > 1 ? payload.attempt : 1;
+  const choiceLinks = await buildChoiceLinks(env, url.origin, payload.issue, payload.outcome, attempt);
   const email = buildCaseReportEmail(payload, choiceLinks);
 
   // 5. Preview mode: return rendered HTML without sending or touching KV
@@ -855,6 +856,11 @@ export async function handleCaseReportRequest(
   }
 
   // 8. Record idempotency key ONLY after a successful send (90-day TTL)
+  try {
+    await recordLatestReport(env, payload.issue, payload.outcome, attempt);
+  } catch (err) {
+    console.error(`case-report: latest-report write failed for #${payload.issue}:`, err);
+  }
   try {
     await env.PIPELINE_KV.put(
       kvKey,

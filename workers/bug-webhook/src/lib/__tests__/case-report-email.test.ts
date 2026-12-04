@@ -296,7 +296,7 @@ describe('POST /api/case-report', () => {
       expect(sentBody.html).toContain('Open the report');
       expect(sentBody.text).toContain('Bug #775');
 
-      expect(env.PIPELINE_KV.put).toHaveBeenCalledTimes(1);
+      expect(env.PIPELINE_KV.put).toHaveBeenCalledTimes(2); // idempotency key + AC5 latest-report marker
       expect(env.PIPELINE_KV.put).toHaveBeenCalledWith(
         'case-report:775:fix_ready',
         expect.any(String),
@@ -314,7 +314,7 @@ describe('POST /api/case-report', () => {
       const first = await worker.fetch(makePostRequest(payload), env as any, createTestCtx());
       expect(first.status).toBe(200);
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(env.PIPELINE_KV.put).toHaveBeenCalledTimes(1);
+      expect(env.PIPELINE_KV.put).toHaveBeenCalledTimes(2);
 
       // Second request with same issue + outcome is a no-op 200
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -325,7 +325,7 @@ describe('POST /api/case-report', () => {
       expect(secondJson.sent).toBe(false);
       expect(secondJson.duplicate).toBe(true);
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(env.PIPELINE_KV.put).toHaveBeenCalledTimes(1);
+      expect(env.PIPELINE_KV.put).toHaveBeenCalledTimes(2); // no new writes on a duplicate
     });
 
     it('sends again when the same issue has a different outcome', async () => {
