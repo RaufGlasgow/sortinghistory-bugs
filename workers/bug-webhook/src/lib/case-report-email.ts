@@ -11,7 +11,7 @@ import {
 } from './email-layout';
 import { sendOwnerEmail, type SendOwnerEmailEnv } from './send-owner-email';
 import { buildChoiceLinks, type CaseChoiceLink } from './case-choice';
-import { claimSend, finalizeSend, recordLatestReport, releaseSend } from './case-choice-store';
+import { claimSend, finalizeSend, getSend, markLatestRecorded, recordLatestReport, releaseSend } from './case-choice-store';
 import type { D1DatabaseLike } from '../bbe';
 
 export const CASE_REPORT_OUTCOMES = [
@@ -866,6 +866,19 @@ export async function handleCaseReportRequest(
   const db = env.BBE_DB;
   try {
     if (!(await claimSend(db, kvKey))) {
+      // Codex r8 P2: already sent (D1 is the lasting record even when the KV record was lost):
+      // repair the newest-email marker if needed and answer duplicate, never 503 forever.
+      const sent = await getSend(db, kvKey);
+      if (sent?.sent_at) {
+        if (!sent.latest_recorded) {
+          await recordLatestReport(db, payload.issue, payload.outcome, attempt, sent.sent_at);
+          await markLatestRecorded(db, kvKey);
+        }
+        return new Response(
+          JSON.stringify({ ok: true, sent: false, duplicate: true, key: kvKey, subject: email.subject }),
+          { status: 200, headers: JSON_HEADERS },
+        );
+      }
       return new Response(
         JSON.stringify({ ok: false, sent: false, duplicate: true, error: 'Another send is in progress; retry' }),
         { status: 503, headers: JSON_HEADERS },
@@ -911,15 +924,16 @@ export async function handleCaseReportRequest(
   // 8. Record idempotency key ONLY after a successful send (90-day TTL).
   // The latest-report marker makes this email's buttons valid; if it fails, the record says so,
   // the caller gets 503 and its retry repairs the marker on the duplicate path above.
-  try {
-    await finalizeSend(db, kvKey);
-  } catch (err) {
-    console.error(`case-report: claim finalize failed for ${kvKey}:`, err);
-  }
   let latestRecorded = true;
   const sentAt = new Date().toISOString();
   try {
+    await finalizeSend(db, kvKey, sentAt);
+  } catch (err) {
+    console.error(`case-report: claim finalize failed for ${kvKey}:`, err);
+  }
+  try {
     await recordLatestReport(db, payload.issue, payload.outcome, attempt, sentAt);
+    await markLatestRecorded(db, kvKey);
   } catch (err) {
     latestRecorded = false;
     console.error(`case-report: latest-report write failed for #${payload.issue}:`, err);

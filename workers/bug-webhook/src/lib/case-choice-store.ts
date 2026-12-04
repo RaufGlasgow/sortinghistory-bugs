@@ -8,7 +8,9 @@
 // Tables (created on first use):
 //   case_report_latest  issue -> the newest report email (outcome, attempt, sent_at). Only moves forward.
 //   case_choices        issue -> the current choice (outcome, choice, attempt, at, acked_at).
-//   case_send_claims    key -> claimed_at; one email per key (stale after 10 min unless sent).
+//   case_send_claims    key -> claimed_at, sent_at, latest_recorded; one email per key (an unsent claim
+//                       goes stale after 10 min). A sent row is the lasting record of the send, so a
+//                       retry repairs a missing newest-email marker without resending (Codex r8).
 
 import type { D1DatabaseLike } from '../bbe';
 
@@ -20,7 +22,7 @@ const SENT_FOREVER = Number.MAX_SAFE_INTEGER;
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS case_report_latest (issue INTEGER PRIMARY KEY, outcome TEXT NOT NULL, attempt INTEGER NOT NULL, sent_at TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS case_choices (issue INTEGER PRIMARY KEY, outcome TEXT NOT NULL, choice TEXT NOT NULL, attempt INTEGER NOT NULL, at TEXT NOT NULL, acked_at TEXT)',
-  'CREATE TABLE IF NOT EXISTS case_send_claims (key TEXT PRIMARY KEY, claimed_at INTEGER NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS case_send_claims (key TEXT PRIMARY KEY, claimed_at INTEGER NOT NULL, sent_at TEXT, latest_recorded INTEGER NOT NULL DEFAULT 0)',
 ];
 
 async function ensureSchema(db: D1DatabaseLike): Promise<void> {
@@ -155,9 +157,31 @@ export async function claimSend(db: D1DatabaseLike, key: string, nowMs: number =
   return changes(res) === 1;
 }
 
-/** Sent: the claim never goes stale, so the email is never sent again. */
-export async function finalizeSend(db: D1DatabaseLike, key: string): Promise<void> {
-  await db.prepare('UPDATE case_send_claims SET claimed_at = ?2 WHERE key = ?1').bind(key, SENT_FOREVER).run();
+/** Sent: the claim never goes stale, so the email is never sent again; sent_at is kept for repairs. */
+export async function finalizeSend(db: D1DatabaseLike, key: string, sentAt: string = new Date().toISOString()): Promise<void> {
+  await db
+    .prepare('UPDATE case_send_claims SET claimed_at = ?2, sent_at = ?3 WHERE key = ?1')
+    .bind(key, SENT_FOREVER, sentAt)
+    .run();
+}
+
+/** The newest-email marker for this send is saved. */
+export async function markLatestRecorded(db: D1DatabaseLike, key: string): Promise<void> {
+  await db.prepare('UPDATE case_send_claims SET latest_recorded = 1 WHERE key = ?1').bind(key).run();
+}
+
+export interface SendRecord {
+  sent_at: string | null;
+  latest_recorded: boolean;
+}
+/** The send row for `key`, or null. sent_at null = a send is in progress (or died; stale after 10 min). */
+export async function getSend(db: D1DatabaseLike, key: string): Promise<SendRecord | null> {
+  await ensureSchema(db);
+  const row = await db
+    .prepare('SELECT sent_at, latest_recorded FROM case_send_claims WHERE key = ?1')
+    .bind(key)
+    .first<{ sent_at: string | null; latest_recorded: number }>();
+  return row ? { sent_at: row.sent_at ?? null, latest_recorded: Number(row.latest_recorded) === 1 } : null;
 }
 
 /** Send failed: free the claim so a retry can send. */

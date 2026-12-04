@@ -419,6 +419,36 @@ describe('/api/case-choice', () => {
     expect([200, 503]).toContain(b.status);
   });
 
+  it('lost KV record + failed marker: the retry repairs from D1, no second email, no endless 503 (Codex r8)', async () => {
+    const { env } = createEnv();
+    const kv = env.PIPELINE_KV as unknown as { put: ReturnType<typeof vi.fn> };
+    const realPut = kv.put.getMockImplementation()!;
+    let broken = true;
+    kv.put.mockImplementation(async (key: string, value: string) => {
+      if (broken && key.startsWith('case-report:')) throw new Error('kv down');
+      return realPut(key, value);
+    });
+    const db = env.BBE_DB as unknown as { prepare: (q: string) => unknown };
+    const realPrepare = db.prepare.bind(db);
+    db.prepare = (q: string) => {
+      if (broken && q.includes('INSERT INTO case_report_latest')) throw new Error('d1 marker down');
+      return realPrepare(q);
+    };
+    const send = () =>
+      call(new Request('https://w.example/api/case-report', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload({ attempt: 5 })),
+      }), env);
+    expect((await send()).status).toBe(503);
+    broken = false;
+    const retry = await send();
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ duplicate: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(getLatest(env, 775)).toMatchObject({ outcome: 'fix_ready', attempt: 5 });
+  });
+
   it('a choice not allowed for the outcome = 400', async () => {
     const { env, store } = createEnv();
     const resp = await call(new Request(`${ORIGIN}/api/case-choice?${await choiceQuery(773, 'not_a_bug', 'ship')}`), env);
