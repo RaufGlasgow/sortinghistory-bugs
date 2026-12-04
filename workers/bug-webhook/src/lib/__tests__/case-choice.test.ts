@@ -260,6 +260,35 @@ describe('/api/case-choice', () => {
     expect(JSON.parse(store.get('case-report-latest:775')!)).toEqual({ outcome: 'needs_person', attempt: 3 });
   });
 
+  it('a failed latest-report write returns 503 and the retry repairs it without a second email', async () => {
+    const { env, store } = createEnv();
+    store.set('case-report-latest:775', JSON.stringify({ outcome: 'fix_ready', attempt: 2 }));
+    const kv = env.PIPELINE_KV as unknown as { put: ReturnType<typeof vi.fn> };
+    const realPut = kv.put.getMockImplementation()!;
+    let failLatest = true;
+    kv.put.mockImplementation(async (key: string, value: string) => {
+      if (key === 'case-report-latest:775' && failLatest) throw new Error('injected');
+      return realPut(key, value);
+    });
+    const send = () =>
+      call(new Request('https://w.example/api/case-report', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload({ attempt: 3 })),
+      }), env);
+    const first = await send();
+    expect(first.status).toBe(503);
+    expect(await first.json()).toMatchObject({ sent: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    failLatest = false;
+    const retry = await send();
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ duplicate: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(store.get('case-report-latest:775')!)).toEqual({ outcome: 'fix_ready', attempt: 3 });
+    expect(JSON.parse(store.get('case-report:775:fix_ready:a3')!).latest_recorded).toBe(true);
+  });
+
   it('a choice not allowed for the outcome = 400', async () => {
     const { env, store } = createEnv();
     const resp = await call(new Request(`${ORIGIN}/api/case-choice?${await choiceQuery(773, 'not_a_bug', 'ship')}`), env);
@@ -325,6 +354,17 @@ describe('/api/case-choices list + ack', () => {
     store.set(`${CASE_CHOICE_KV_PREFIX}775`, JSON.stringify({ issue: 775, outcome: 'fix_ready', choice: 'dont_ship', at: '2026-12-04T11:00:00.000Z', picked: false }));
     const again = (await (await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env)).json()) as { choices: { choice: string }[] };
     expect(again.choices.map((c) => c.choice)).toEqual(['dont_ship']);
+  });
+
+  it('a choice from an email that a newer report replaced is not handed to the Mac', async () => {
+    const { env, store } = createEnv();
+    store.set(`${CASE_CHOICE_KV_PREFIX}775`, JSON.stringify({ issue: 775, outcome: 'fix_ready', choice: 'ship', attempt: 1, at: '2026-12-04T10:00:00.000Z', picked: false }));
+    store.set('case-report-latest:775', JSON.stringify({ outcome: 'needs_person', attempt: 2 }));
+    const list = (await (await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env)).json()) as { choices: unknown[] };
+    expect(list.choices).toEqual([]);
+    store.set('case-report-latest:775', JSON.stringify({ outcome: 'fix_ready', attempt: 1 }));
+    const current = (await (await call(new Request(`${ORIGIN}/api/case-choices`, { headers: auth }), env)).json()) as { choices: unknown[] };
+    expect(current.choices).toHaveLength(1);
   });
 });
 
