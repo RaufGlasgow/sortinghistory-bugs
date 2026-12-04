@@ -11,6 +11,7 @@
 //   - The Mac endpoints use the existing CASE_REPORT_TOKEN bearer.
 
 import { escapeHtml } from './html-escape';
+import type { D1DatabaseLike } from '../bbe';
 import {
   escapeHtmlWithBreaks,
   renderEmailFooter,
@@ -55,6 +56,25 @@ export interface CaseChoiceEnv extends SendOwnerEmailEnv {
   CASE_REPORT_TOKEN?: string;
   CASE_CHOICE_SECRET?: string;
   PIPELINE_KV: KVNamespace;
+  BBE_DB?: D1DatabaseLike; // transactional claims for player emails (KV has no compare-and-set)
+}
+
+// Codex r6 P2: two overlapping ask-player requests must not both email the player.
+// A D1 row is the atomic claim; a claim older than CLAIM_STALE_MS (worker died mid-send) can be retaken.
+const CLAIM_STALE_MS = 10 * 60 * 1000;
+async function claimSend(db: D1DatabaseLike, key: string): Promise<boolean> {
+  await db.prepare('CREATE TABLE IF NOT EXISTS case_send_claims (key TEXT PRIMARY KEY, claimed_at INTEGER NOT NULL)').run();
+  const now = Date.now();
+  const res = await db
+    .prepare(
+      'INSERT INTO case_send_claims (key, claimed_at) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET claimed_at = excluded.claimed_at WHERE case_send_claims.claimed_at < ?3',
+    )
+    .bind(key, now, now - CLAIM_STALE_MS)
+    .run();
+  return ((res as { meta?: { changes?: number } }).meta?.changes ?? 0) === 1;
+}
+async function releaseSend(db: D1DatabaseLike, key: string): Promise<void> {
+  await db.prepare('DELETE FROM case_send_claims WHERE key = ?1').bind(key).run();
 }
 
 export interface CaseChoiceRecord {
@@ -550,14 +570,32 @@ export async function handleCaseAskPlayer(
     return jsonResponse({ error: 'Idempotency store unavailable' }, 503);
   }
 
+  if (!env.BBE_DB) return jsonResponse({ error: 'Claim store unavailable' }, 503);
+  const db = env.BBE_DB;
+  try {
+    if (!(await claimSend(db, kvKey))) return jsonResponse({ ok: true, sent: false, duplicate: true, in_progress: true });
+  } catch (err) {
+    console.error(`case-ask-player: claim failed for #${issue}:`, err);
+    return jsonResponse({ error: 'Claim store unavailable' }, 503);
+  }
+  const release = async () => {
+    try {
+      await releaseSend(db, kvKey);
+    } catch (err) {
+      console.error(`case-ask-player: claim release failed for #${issue} (retakeable after 10 min):`, err);
+    }
+  };
+
   let email: string | null;
   try {
     email = await deps.fetchReporterEmail(issue);
   } catch (err) {
     console.error(`case-ask-player: reporter lookup failed for #${issue}:`, err);
+    await release();
     return jsonResponse({ error: 'Reporter lookup failed' }, 502);
   }
   if (!email || !email.includes('@')) {
+    await release();
     return jsonResponse({ ok: false, sent: false, reason: 'no-reporter-email' }, 404);
   }
 
@@ -584,7 +622,14 @@ export async function handleCaseAskPlayer(
     text: `${question}\n\nJust reply to this email. Thank you for helping us make the game better.`,
   });
   if (!result.ok) {
+    await release();
     return jsonResponse({ ok: false, sent: false, error: 'send-failed' }, 502);
+  }
+  // Sent: the claim becomes permanent (never stale), so even a lost KV record cannot resend.
+  try {
+    await db.prepare('UPDATE case_send_claims SET claimed_at = ?2 WHERE key = ?1').bind(kvKey, Number.MAX_SAFE_INTEGER).run();
+  } catch (err) {
+    console.error(`case-ask-player: claim finalize failed for #${issue}:`, err);
   }
   try {
     await env.PIPELINE_KV.put(kvKey, JSON.stringify({ sent_at: new Date().toISOString(), issue }), {

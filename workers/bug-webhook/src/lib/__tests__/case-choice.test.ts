@@ -40,6 +40,37 @@ function createMockKV(initial: Record<string, string> = {}) {
   return { store, kv };
 }
 
+// In-memory D1 for the ask-player claim table (only the statements case-choice.ts uses).
+function createMockD1() {
+  const rows = new Map<string, number>();
+  const prepare = (sql: string) => {
+    let args: unknown[] = [];
+    const stmt = {
+      bind: (...a: unknown[]) => ((args = a), stmt),
+      first: async () => null,
+      all: async () => ({ results: [], success: true, meta: {} }),
+      run: async () => {
+        let changes = 0;
+        if (sql.startsWith('INSERT INTO case_send_claims')) {
+          const [key, now, staleBefore] = args as [string, number, number];
+          const cur = rows.get(key);
+          if (cur === undefined || cur < staleBefore) {
+            rows.set(key, now);
+            changes = 1;
+          }
+        } else if (sql.startsWith('DELETE FROM case_send_claims')) {
+          changes = rows.delete(args[0] as string) ? 1 : 0;
+        } else if (sql.startsWith('UPDATE case_send_claims')) {
+          if (rows.has(args[0] as string)) rows.set(args[0] as string, args[1] as number);
+        }
+        return { results: [], success: true, meta: { changes } };
+      },
+    };
+    return stmt;
+  };
+  return { rows, db: { prepare } };
+}
+
 function createEnv(overrides: Record<string, unknown> = {}) {
   const { kv, store } = createMockKV();
   return {
@@ -52,7 +83,7 @@ function createEnv(overrides: Record<string, unknown> = {}) {
       CASE_REPORT_TOKEN: TOKEN,
       CASE_CHOICE_SECRET: SECRET,
       PIPELINE_KV: kv,
-      BBE_DB: {},
+      BBE_DB: createMockD1().db,
       ...overrides,
     },
   };
@@ -441,6 +472,33 @@ describe('/api/case-ask-player', () => {
     const second = await call(req({ issue: 790, question: 'Which <b>screen</b> were you on?' }), env);
     expect(await second.json()).toMatchObject({ sent: false, duplicate: true });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('two overlapping requests email the player once', async () => {
+    let releaseLookup!: () => void;
+    const gate = new Promise<void>((r) => (releaseLookup = r));
+    vi.mocked(bbe.fetchReporterEmailFromIssue).mockImplementation(async () => {
+      await gate;
+      return { email: 'player@example.com', gameLanguage: null, locale: null };
+    });
+    const { env } = createEnv();
+    const a = call(req({ issue: 792, question: 'Which screen?' }), env);
+    const b = call(req({ issue: 792, question: 'Which screen?' }), env);
+    await new Promise((r) => setTimeout(r, 5));
+    releaseLookup();
+    const bodies = await Promise.all([a, b].map(async (p) => (await p).json()));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(bodies.filter((x) => (x as { sent: boolean }).sent)).toHaveLength(1);
+    vi.mocked(bbe.fetchReporterEmailFromIssue).mockReset();
+    vi.mocked(bbe.fetchReporterEmailFromIssue).mockResolvedValue({ email: 'player@example.com', gameLanguage: null, locale: null });
+  });
+
+  it('a failed send releases the claim so the retry sends', async () => {
+    const { env } = createEnv();
+    fetchMock.mockResolvedValueOnce(new Response('{"error":"x"}', { status: 500 }));
+    expect((await call(req({ issue: 793, question: 'q?' }), env)).status).toBe(502);
+    const retry = await call(req({ issue: 793, question: 'q?' }), env);
+    expect(await retry.json()).toMatchObject({ sent: true });
   });
 
   it('404 when no reporter email is found', async () => {
