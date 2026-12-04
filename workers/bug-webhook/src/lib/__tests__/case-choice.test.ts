@@ -289,6 +289,26 @@ describe('/api/case-choice', () => {
     expect(JSON.parse(store.get('case-report:775:fix_ready:a3')!).latest_recorded).toBe(true);
   });
 
+  it('an older attempt sent or repaired late never replaces a newer latest marker', async () => {
+    const { env, store } = createEnv();
+    store.set('case-report-latest:775', JSON.stringify({ outcome: 'needs_person', attempt: 3 }));
+    store.set('case-report:775:fix_ready:a2', JSON.stringify({ issue: 775, outcome: 'fix_ready', latest_recorded: false }));
+    const send = (attempt: number) =>
+      call(new Request('https://w.example/api/case-report', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload({ attempt })),
+      }), env);
+    expect((await send(2)).status).toBe(200);
+    expect(JSON.parse(store.get('case-report-latest:775')!)).toEqual({ outcome: 'needs_person', attempt: 3 });
+    const old = await call(new Request(`${ORIGIN}/api/case-choice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: await choiceQuery(775, 'fix_ready', 'ship', undefined, 2),
+    }), env);
+    expect(old.status).toBe(409);
+  });
+
   it('a choice not allowed for the outcome = 400', async () => {
     const { env, store } = createEnv();
     const resp = await call(new Request(`${ORIGIN}/api/case-choice?${await choiceQuery(773, 'not_a_bug', 'ship')}`), env);

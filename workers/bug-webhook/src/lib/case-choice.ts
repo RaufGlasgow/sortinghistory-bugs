@@ -94,6 +94,10 @@ export async function recordLatestReport(
   outcome: CaseReportOutcome,
   attempt: number,
 ): Promise<void> {
+  // Codex r4 P2: never move backwards. A delayed or retried older attempt must not
+  // replace a newer email's marker (that would re-enable the older email's buttons).
+  const current = parseLatest(await env.PIPELINE_KV.get(latestReportKey(issue)));
+  if (current && current.attempt > attempt) return;
   await env.PIPELINE_KV.put(latestReportKey(issue), JSON.stringify({ outcome, attempt }), {
     expirationTtl: CASE_REPORT_KV_TTL_SECONDS,
   });
