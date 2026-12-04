@@ -571,6 +571,9 @@ describe('/api/case-ask-player', () => {
     const sent = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string);
     expect(sent.to).toEqual(['player@example.com']);
     expect(sent.html).not.toContain('<b>screen</b>');
+    // Replies reach the public contact address; the owner's private address never goes to a player.
+    expect(sent.from).toBe('Sorting History <hello@sortinghistory.com>');
+    expect(JSON.stringify(sent)).not.toContain('owner@example.com');
 
     const second = await call(req({ issue: 790, question: 'Which <b>screen</b> were you on?' }), env);
     expect(await second.json()).toMatchObject({ sent: false, duplicate: true });

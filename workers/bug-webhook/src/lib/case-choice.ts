@@ -476,6 +476,8 @@ export async function handleCaseAskPlayer(
     }),
     footerHtml: renderEmailFooter('About your bug report'),
   });
+  // Replies go to the public contact address (the helper's default sender), which is routed to the
+  // owner. The owner's private address (OWNER_EMAIL) is never put in a player-facing email.
   const result = await sendOwnerEmail(env, {
     to: email,
     subject: 'A quick question about your Sorting History bug report',
