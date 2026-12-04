@@ -817,15 +817,15 @@ export async function handleCaseReportRequest(
   }
   if (existing !== null) {
     // Codex r3 P2: an earlier send whose latest-report marker failed is repaired here (no second email).
-    let record: { latest_recorded?: boolean } | null = null;
+    let record: { latest_recorded?: boolean; sent_at?: string } | null = null;
     try {
-      record = JSON.parse(existing) as { latest_recorded?: boolean };
+      record = JSON.parse(existing) as { latest_recorded?: boolean; sent_at?: string };
     } catch {
       record = null;
     }
     if (record && record.latest_recorded === false) {
       try {
-        await recordLatestReport(env, payload.issue, payload.outcome, attempt);
+        await recordLatestReport(env, payload.issue, payload.outcome, attempt, record.sent_at ?? '');
         await env.PIPELINE_KV.put(kvKey, JSON.stringify({ ...record, latest_recorded: true }), {
           expirationTtl: CASE_REPORT_KV_TTL_SECONDS,
         });
@@ -880,8 +880,9 @@ export async function handleCaseReportRequest(
   // The latest-report marker makes this email's buttons valid; if it fails, the record says so,
   // the caller gets 503 and its retry repairs the marker on the duplicate path above.
   let latestRecorded = true;
+  const sentAt = new Date().toISOString();
   try {
-    await recordLatestReport(env, payload.issue, payload.outcome, attempt);
+    await recordLatestReport(env, payload.issue, payload.outcome, attempt, sentAt);
   } catch (err) {
     latestRecorded = false;
     console.error(`case-report: latest-report write failed for #${payload.issue}:`, err);
@@ -890,7 +891,7 @@ export async function handleCaseReportRequest(
     await env.PIPELINE_KV.put(
       kvKey,
       JSON.stringify({
-        sent_at: new Date().toISOString(),
+        sent_at: sentAt,
         issue: payload.issue,
         outcome: payload.outcome,
         subject: email.subject,

@@ -73,6 +73,7 @@ export function latestReportKey(issue: number): string {
 interface LatestReport {
   outcome: string;
   attempt: number;
+  sent_at?: string; // ISO time the email went out; orders two sends of the same attempt
 }
 function parseLatest(raw: string | null): LatestReport | null {
   if (!raw) return null;
@@ -83,9 +84,10 @@ function parseLatest(raw: string | null): LatestReport | null {
     return null;
   }
 }
-/** One rule for "is this the newest email's decision?" (choice page + Mac pickup list). No marker = nothing newer known. */
-function isSuperseded(latest: LatestReport | null, outcome: string, attempt: number): boolean {
-  return latest !== null && (latest.outcome !== outcome || latest.attempt !== attempt);
+/** One rule for "is this the newest email's decision?" (choice page + Mac pickup list).
+ *  Codex r5 P2: no marker (never written, or expired after 90 days) = not current: fail closed. */
+function isCurrentReport(latest: LatestReport | null, outcome: string, attempt: number): boolean {
+  return latest !== null && latest.outcome === outcome && latest.attempt === attempt;
 }
 /** Called after a case-report email goes out: only that email's buttons stay valid. */
 export async function recordLatestReport(
@@ -93,12 +95,17 @@ export async function recordLatestReport(
   issue: number,
   outcome: CaseReportOutcome,
   attempt: number,
+  sentAt: string,
 ): Promise<void> {
-  // Codex r4 P2: never move backwards. A delayed or retried older attempt must not
-  // replace a newer email's marker (that would re-enable the older email's buttons).
+  // Codex r4/r5 P2: never move backwards. Order = (attempt, sent_at), so a delayed send or a
+  // repair retry of an older email never replaces a newer one's marker (that would re-enable
+  // the older email's buttons). KV has no compare-and-set; the Mac sends one report at a time.
   const current = parseLatest(await env.PIPELINE_KV.get(latestReportKey(issue)));
-  if (current && current.attempt > attempt) return;
-  await env.PIPELINE_KV.put(latestReportKey(issue), JSON.stringify({ outcome, attempt }), {
+  if (current) {
+    if (current.attempt > attempt) return;
+    if (current.attempt === attempt && (current.sent_at ?? '') > sentAt) return;
+  }
+  await env.PIPELINE_KV.put(latestReportKey(issue), JSON.stringify({ outcome, attempt, sent_at: sentAt }), {
     expirationTtl: CASE_REPORT_KV_TTL_SECONDS,
   });
 }
@@ -355,7 +362,7 @@ export async function handleCaseChoicePage(
     return messagePage('Not saved', 'Your choice could not be saved. Please tap the email button again.', 503, '#b91c1c');
   }
   // Codex r2 P2: an older email (earlier outcome or attempt) must not change the current decision.
-  if (isSuperseded(latest, outcome, attempt)) {
+  if (!isCurrentReport(latest, outcome, attempt)) {
     return messagePage(
       'Out of date',
       `This email is out of date. Please use the newest email for bug #${issue}.`,
@@ -433,7 +440,7 @@ export async function handleCaseChoicesList(request: Request, env: CaseChoiceEnv
         if (record && !record.picked && (await env.PIPELINE_KV.get(ackKey(record.issue, record.at))) === null) {
           // Codex r3 P2: a choice made on an email that a newer report has since replaced is never handed out.
           const latest = parseLatest(await env.PIPELINE_KV.get(latestReportKey(record.issue)));
-          if (isSuperseded(latest, record.outcome, record.attempt ?? 1)) continue;
+          if (!isCurrentReport(latest, record.outcome, record.attempt ?? 1)) continue;
           choices.push({
             issue: record.issue,
             outcome: record.outcome,
