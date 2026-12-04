@@ -144,6 +144,22 @@ describe('choice buttons in the case-report email', () => {
   });
 });
 
+describe('case-report attempt', () => {
+  it('a rerun (attempt 2) with the same outcome sends a new email; same attempt does not', async () => {
+    const { env } = createEnv();
+    const post = (body: object) =>
+      call(new Request('https://w.example/api/case-report', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }), env);
+    expect(await (await post(payload({ outcome: 'needs_person', branch: null }))).json()).toMatchObject({ sent: true });
+    expect(await (await post(payload({ outcome: 'needs_person', branch: null, attempt: 2 }))).json()).toMatchObject({ sent: true });
+    expect(await (await post(payload({ outcome: 'needs_person', branch: null, attempt: 2 }))).json()).toMatchObject({ duplicate: true });
+    expect((await post(payload({ attempt: 0 }))).status).toBe(400);
+  });
+});
+
 describe('/api/case-choice', () => {
   it('GET shows a confirm page and stores nothing', async () => {
     const { env, store } = createEnv();

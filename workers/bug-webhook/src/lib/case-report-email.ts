@@ -53,6 +53,7 @@ export interface CaseReportPayload {
   open_findings?: string[] | null;
   reply_draft?: string | null;
   issue_url: string;
+  attempt?: number | null; // AC5.7: >1 after "Fix or change it anyway" reruns the case
 }
 
 export interface CaseReportEmail {
@@ -229,6 +230,10 @@ export function validateCaseReport(data: unknown): CaseReportValidationResult {
     errors.push({ field: 'open_findings', message: 'open_findings must be an array of strings' });
   }
 
+  if (raw.attempt !== undefined && raw.attempt !== null && !isPositiveInt(raw.attempt)) {
+    errors.push({ field: 'attempt', message: 'attempt must be a positive integer' });
+  }
+
   if (raw.branch !== undefined && raw.branch !== null) {
     if (typeof raw.branch !== 'string') {
       errors.push({ field: 'branch', message: 'branch must be a string' });
@@ -264,6 +269,7 @@ export function validateCaseReport(data: unknown): CaseReportValidationResult {
       open_findings: (raw.open_findings as string[] | null | undefined) ?? null,
       reply_draft: (raw.reply_draft as string | null | undefined) ?? null,
       issue_url: raw.issue_url as string,
+      attempt: isPositiveInt(raw.attempt) ? raw.attempt : null,
     },
   };
 }
@@ -793,7 +799,8 @@ export async function handleCaseReportRequest(
   }
 
   // 6. Idempotency check in PIPELINE_KV
-  const kvKey = `case-report:${payload.issue}:${payload.outcome}`;
+  const attemptSuffix = payload.attempt && payload.attempt > 1 ? `:a${payload.attempt}` : '';
+  const kvKey = `case-report:${payload.issue}:${payload.outcome}${attemptSuffix}`;
   let existing: string | null;
   try {
     existing = await env.PIPELINE_KV.get(kvKey);
