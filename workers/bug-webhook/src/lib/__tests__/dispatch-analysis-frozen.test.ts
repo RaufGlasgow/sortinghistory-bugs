@@ -1,18 +1,27 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { dispatchAnalysis } from '../../index';
+import worker from '../../index';
 
-// PIPE-DISPATCH-PENDING-FALSE-STUCK-WHILE-FROZEN-001
-describe('dispatchAnalysis while triage is frozen', () => {
+// PIPE-SEMI-AUTO-BUG-FIX-001 AC6.2: cloud dispatchAnalysis is retired.
+// Intake creates the GitHub issue, uploads any screenshot, and emails the owner
+// without dispatching to sortinghistory-bugs/dispatches.
+describe('POST /api/bug intake after AC6.2 dispatch retirement', () => {
   let fetchMock: ReturnType<typeof vi.fn>;
-  const baseEnv = {
-    BUGS_REPO_PAT: 'expired',
-    BUGS_REPO: 'owner/bugs',
-    GITHUB_REPO: 'owner/private',
-    GITHUB_TOKEN: 'ghp_test',
-  };
+  let waitUntilPromises: Promise<unknown>[];
 
   beforeEach(() => {
-    fetchMock = vi.fn(async () => new Response('{"message":"Bad credentials"}', { status: 401 }));
+    waitUntilPromises = [];
+    fetchMock = vi.fn(async (url: string) => {
+      if (url === 'https://api.github.com/repos/owner/private/issues') {
+        return new Response(
+          JSON.stringify({ number: 777, html_url: 'https://github.com/owner/private/issues/777' }),
+          { status: 201 },
+        );
+      }
+      if (url === 'https://api.resend.com/emails') {
+        return new Response(JSON.stringify({ id: 'email_123' }), { status: 200 });
+      }
+      return new Response('unexpected url: ' + url, { status: 500 });
+    });
     (globalThis as unknown as { fetch: unknown }).fetch = fetchMock;
   });
 
@@ -20,19 +29,51 @@ describe('dispatchAnalysis while triage is frozen', () => {
     vi.restoreAllMocks();
   });
 
-  it('makes no GitHub call and adds no label when TRIAGE_DISPATCH is off', async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await dispatchAnalysis({ ...baseEnv, TRIAGE_DISPATCH: 'off' } as any, 727);
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
+  it('creates issue, uploads screenshot, emails owner, and never calls /dispatches', async () => {
+    const r2Put = vi.fn(async () => {});
+    const kvPut = vi.fn(async () => {});
+    const env = {
+      GITHUB_TOKEN: 'ghp_test',
+      GITHUB_REPO: 'owner/private',
+      BUGS_REPO_PAT: 'ghp_bugs',
+      BUGS_REPO: 'owner/bugs',
+      WEBHOOK_SECRET: 'whsec_test',
+      RESEND_API_KEY: 're_test',
+      OWNER_EMAIL: 'owner@example.com',
+      SCREENSHOTS_BUCKET: { put: r2Put } as unknown as R2Bucket,
+      PIPELINE_KV: {
+        get: vi.fn(async () => null),
+        put: kvPut,
+        delete: vi.fn(async () => {}),
+        list: vi.fn(async () => ({ keys: [], list_complete: true, cacheStatus: null })),
+        getWithMetadata: vi.fn(async () => ({ value: null, metadata: null, cacheStatus: null })),
+      } as unknown as KVNamespace,
+    };
+    const ctx = {
+      waitUntil: vi.fn((p: Promise<unknown>) => { waitUntilPromises.push(p); }),
+      passThroughOnException: vi.fn(),
+    } as unknown as ExecutionContext;
 
-  it('still dispatches and falls back to dispatch-pending when TRIAGE_DISPATCH is not off', async () => {
+    const req = new Request('https://sortinghistory.com/api/bug', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        description: 'Timeline card date is wrong in test report',
+        screenshot: btoa('fake-png-bytes'),
+      }),
+    });
+
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await dispatchAnalysis({ ...baseEnv, USE_AGENT_PIPELINE: 'false' } as any, 727);
-    const urls = fetchMock.mock.calls.map((c) => c[0] as string);
-    expect(urls[0]).toBe('https://api.github.com/repos/owner/bugs/dispatches');
-    const labelCall = fetchMock.mock.calls.find((c) => (c[0] as string).endsWith('/issues/727/labels'));
-    expect(labelCall).toBeDefined();
-    expect(JSON.parse((labelCall![1] as RequestInit).body as string)).toEqual({ labels: ['dispatch-pending'] });
+    const resp = await worker.fetch(req, env as any, ctx);
+    await Promise.all(waitUntilPromises);
+
+    expect(resp.status).toBe(201);
+    expect(r2Put).toHaveBeenCalledTimes(1);
+
+    const calledUrls = fetchMock.mock.calls.map((c) => c[0] as string);
+    expect(calledUrls).toContain('https://api.github.com/repos/owner/private/issues');
+    expect(calledUrls).toContain('https://api.resend.com/emails');
+    expect(calledUrls.some((u) => u.includes('/dispatches'))).toBe(false);
+    expect(calledUrls.some((u) => u.endsWith('/labels'))).toBe(false);
   });
 });
